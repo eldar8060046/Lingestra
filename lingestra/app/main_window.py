@@ -880,11 +880,17 @@ class MainWindow(QMainWindow):
             return
         spec = self._source_spec()
         factory = self.worker_factory
+        extra = {}
         if factory is None:
             from .worker import RecognitionWorker
+            from ..output.chat_sender import FallbackClipboard, SystemClipboard
+            from .qt_clipboard import QtClipboard
             factory = RecognitionWorker
+            if getattr(self, "_qt_clipboard", None) is None:      # lives on the GUI thread; the worker calls into it
+                self._qt_clipboard = QtClipboard(self)
+            extra["clipboard"] = FallbackClipboard(self._qt_clipboard, SystemClipboard())
         self.worker = w = factory(spec, self.cfg.model, threshold=self.thr.value() / 100,
-                                  send_mode=self.send_mode_value(), loop=self.cfg.loop, store=self.store)
+                                  send_mode=self.send_mode_value(), loop=self.cfg.loop, store=self.store, **extra)
         w.paused = self.pause.isChecked()
         w.preview.connect(self.on_preview); w.events.connect(self.on_events); w.stats.connect(self.on_stats)
         w.sent.connect(self.on_sent); w.failed.connect(self.on_failed)

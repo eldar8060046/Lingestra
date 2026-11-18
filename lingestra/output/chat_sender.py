@@ -81,6 +81,22 @@ class SystemClipboard:
         return [c for c in cands if shutil.which(c[0])]
 
 
+class FallbackClipboard:
+    """Try each clipboard backend in order; True on the first success, False if all fail."""
+
+    def __init__(self, *backends):
+        self._backends = [b for b in backends if b is not None]
+
+    def copy(self, text: str) -> bool:
+        for b in self._backends:
+            try:
+                if b.copy(text):
+                    return True
+            except Exception:
+                continue
+        return False
+
+
 class PynputKeyboard:
     """Paste (+Enter) via pynput. Raises on any failure so caller can degrade."""
 

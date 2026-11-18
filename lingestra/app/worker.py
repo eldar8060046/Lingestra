@@ -33,7 +33,7 @@ class RecognitionWorker(QThread):
 
     def __init__(self, source_spec, model_path, threshold=0.80, send_mode="clipboard",
                  loop=False, store=None, parent=None,
-                 countdown_s=3.0, press_enter=False, use_model=None, templates=None):
+                 countdown_s=3.0, press_enter=False, use_model=None, templates=None, clipboard=None):
         super().__init__(parent)
         self.source_spec, self.model_path = source_spec, model_path
         self.threshold, self.send_mode, self.loop = threshold, send_mode, loop
@@ -47,6 +47,7 @@ class RecognitionWorker(QThread):
         self.hold_commit_s = None       # how long holding still ends a word (None = the recogniser's default)
         self.auto_finish = True         # False: the message is only finished by Send now / Space / the separator gesture
         self.finger_answers = True      # False: questions are answered by tap / keys only
+        self._clipboard = clipboard     # None = ChatSender's default (SystemClipboard)
         self._templates0 = templates    # applied at start (set_templates() before start() also works)
         self._cmds = queue.Queue()      # UI -> worker commands, drained between frames
         self._stop = False
@@ -158,7 +159,7 @@ class RecognitionWorker(QThread):
                 rec.set_templates(self._templates0)
             # countdown gives the signer time to focus the chat window; never inject keys instantly
             self._sender = ChatSender(mode="clipboard", press_enter=self.press_enter,
-                                      countdown_s=self.countdown_s)
+                                      countdown_s=self.countdown_s, clipboard=self._clipboard)
             # re-checked every 0.1 s during the countdown and just before pasting
             self._sender.should_abort = lambda: (self._cancel_send or self.paused or self._stop
                                                  or self.send_mode == "none")

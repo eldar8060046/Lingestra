@@ -1,3 +1,3 @@
-from .chat_sender import ChatSender, SendResult
+from .chat_sender import ChatSender, FallbackClipboard, SendResult, SystemClipboard
 
-__all__ = ["ChatSender", "SendResult"]
+__all__ = ["ChatSender", "FallbackClipboard", "SendResult", "SystemClipboard"]

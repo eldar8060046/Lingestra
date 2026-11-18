@@ -31,4 +31,6 @@ So the portable route is "type as the user", i.e. the clipboard.
 3. Clipboard only (user presses Ctrl/Cmd+V)
 4. Failure message in the dashboard (no clipboard tool found), with the text still shown on screen
 
+The dashboard copies through the desktop's own (Qt) clipboard first and falls back to pyperclip / wl-copy / xclip / xsel / pbcopy / clip.
+
 Message text is never written to INFO logs.

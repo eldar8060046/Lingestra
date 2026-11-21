@@ -4,3 +4,5 @@ __pycache__/
 graphify-out/
 claude_chatlog/
 venv/
+data/raw_videos/
+scratch/

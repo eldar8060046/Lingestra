@@ -1,0 +1,11 @@
+<!doctype html><meta charset="utf-8"><title>chat: single-line input in a form with a submit button</title>
+<div id="log"></div>
+<form id="form"><input id="f" type="text"><button type="submit">Go</button></form>
+<script>
+  window.__msgs = []; window.__enter = 0;
+  document.getElementById("form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const f = document.getElementById("f"); window.__msgs.push(f.value); f.value = "";
+    const d = document.createElement("div"); d.textContent = "sent"; document.getElementById("log").appendChild(d);
+  });
+</script>

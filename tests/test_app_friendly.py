@@ -367,12 +367,38 @@ def test_mirror_button_says_on_or_off(win):
     win.set_mirror(True); assert b.text() == "Mirror: On"
 
 
-def test_settings_camera_card_hides_technical_source_and_shows_status(win):
-    assert not win.src_box.isVisibleTo(win) and win.cam_status.text()
+def test_settings_camera_card_is_webcam_only_and_shows_status(win):
+    assert not hasattr(win, "src_kind") and not hasattr(win, "b_browse") and win.cam_status.text()
+    assert win._source_spec().startswith("landmarks:")          # test/demo override; never offered in the UI
     win.on_failed("cannot open camera 0")
     assert "No camera found" in win.cam_status.text()
     win.on_preview(None, _hand_lm()); assert "No camera" not in win.cam_status.text() and "working" in win.cam_status.text().lower() or "Playing" in win.cam_status.text()
-    win.set_tech(True); assert not win.src_box.isHidden()
+    win.set_tech(True); assert not hasattr(win, "src_box")
+
+
+def test_camera_dropdown_lists_cameras_persists_choice_and_ignores_old_values(win, monkeypatch):
+    texts = lambda: [win.cam_sel.itemText(i) for i in range(win.cam_sel.count())]
+    monkeypatch.setattr(type(win), "_detect_cameras", staticmethod(lambda: [(0, "Cam A"), (2, "Cam B")]))
+    win.settings["camera_index"] = 2; win._fill_cameras()
+    assert texts() == ["Camera 1: Cam A", "Camera 2: Cam B"] and win.cam_sel.currentData() == 2
+    assert not win.cam_sel.isHidden()
+    win.cam_sel.setCurrentIndex(0); assert win.settings["camera_index"] == 0
+    win._dev_source = None; assert win._source_spec() == "webcam"
+    win.cam_sel.setCurrentIndex(1); assert win.settings["camera_index"] == 2 and win._source_spec() == "webcam:2"
+    win.settings["camera_index"] = "video"; win._fill_cameras()          # old / garbage value -> first camera
+    assert win.cam_sel.currentData() == 0
+    monkeypatch.setattr(type(win), "_detect_cameras", staticmethod(lambda: [(0, "Only Cam")]))
+    win._fill_cameras(); assert texts() == ["Only Cam"] and win.cam_sel.isHidden()
+
+
+def test_restart_camera_drops_dev_recording_override():
+    w = make_win(name="test_store_webcam_override")
+    try:
+        assert w._source_spec().startswith("landmarks:")
+        w.b_apply.click(); app.processEvents()
+        assert w._source_spec().startswith("webcam")
+    finally:
+        w.close()
 
 
 def test_history_tooltip_is_plain_text_and_settings_changes_are_audited(win):
@@ -477,6 +503,16 @@ def test_retry_by_fingers_removes_the_placeholder(win):
     assert win.words == ["Mother", "..."]
     w.events.emit([Ev("retry", None, 1.0)])
     assert win.words == ["Mother"] and not win.clarify.isVisible() and "sign it again" in win.pill.text()
+
+
+def test_last_message_shows_how_sure_and_how_fast(win):
+    from lingestra.live.recognizer import Event
+    w = win.worker
+    words = [Event("sign", "Mother", 0.9, 100.0), Event("sign", "Medicine", 0.8, 200.0)]
+    w.events.emit([Event("sentence", "Mother Medicine", 1.0, 0.0, word_events=words)])
+    assert win.last_meta.isVisibleTo(win) and win.last_meta.text() == "Confidence 85%   -   Delay 150 ms"
+    w.events.emit([Event("sentence", "Water", 1.0, 0.0)])                  # no word events: nothing to show
+    assert not win.last_meta.isVisibleTo(win) and win.last_meta_text == ""
 
 
 def test_only_the_last_message_is_shown(win):
@@ -719,6 +755,35 @@ def test_the_send_choice_is_saved_and_an_old_on_off_setting_is_converted():
         win = MainWindow(Config(source="landmarks:x.npy", model=MODEL), worker_factory=FakeWorker, store=store)
         assert win.send_policy == expect and win.policy_btns[expect].isChecked()
         win.close()
+
+
+def test_how_sure_i_was_choice_is_plain_applied_saved_and_old_settings_load(win):
+    w = win.worker
+    assert list(win.meta_btns) == ["off", "newline", "inline"] and win.meta_mode == "off" and w.meta_mode == "off"
+    assert [b.text() for b in win.meta_btns.values()] == ["Off", "New line", "After the message"]
+    assert [k for k, b in win.meta_btns.items() if b.isChecked()] == ["off"]
+    texts = " | ".join(visible_texts(win.talk_panel))
+    assert "Add how sure I was and how fast" in texts and "Everyone in the meeting will see" in texts
+    win.meta_btns["newline"].click()
+    assert win.meta_mode == "newline" and w.meta_mode == "newline" and win.store.load_settings()["meta_mode"] == "newline"
+    win.meta_btns["inline"].click()
+    assert w.meta_mode == "inline" and [k for k, b in win.meta_btns.items() if b.isChecked()] == ["inline"]
+    win.set_meta_mode("bogus"); assert win.meta_mode == "inline"
+    assert win.meta_btns["inline"].isVisibleTo(win.talk_panel) and win.meta_btns["inline"].height() >= 40   # fits at 1000 x 640 (scrolls)
+    win.close()
+    w2 = make_win("test_store_friendly", fresh=False)                  # restored on the next start
+    assert w2.meta_mode == "inline" and w2.meta_btns["inline"].isChecked() and w2.worker.meta_mode == "inline"
+    w2.close()
+    # settings saved before this option existed (no key) load as 'off'
+    store = scratch_store("test_store_meta_legacy")
+    store.save_settings({"seen_help": True, "send_policy": "manual"})
+    w3 = MainWindow(Config(source="landmarks:x.npy", model=MODEL), worker_factory=FakeWorker, store=store)
+    assert w3.meta_mode == "off" and w3.meta_btns["off"].isChecked() and w3.send_policy == "manual"
+    w3.close()
+    w4 = MainWindow(Config(source="landmarks:x.npy", model=MODEL, meta_mode="newline"), worker_factory=FakeWorker,
+                    store=scratch_store("test_store_meta_cfg"))
+    assert w4.meta_mode == "newline"                                   # Config value is the default; a saved choice wins
+    w4.close()
 
 
 def test_finger_check_shows_raw_readings_and_copies_a_report(win):

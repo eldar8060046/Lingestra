@@ -1,0 +1,31 @@
+<!doctype html><meta charset="utf-8"><title>controlled input (React-like)</title>
+<!-- Simulates a framework-controlled input.
+     mode=react (default): a value tracker like React's: programmatic `el.value = x` through the instance
+       setter updates the tracker, so the following input event looks like "no change" and the state is
+       NOT updated, then the controlled render resets the value. Only the native prototype setter works.
+     mode=reject-synthetic: resets the value on any input event that is not trusted (isTrusted=false).
+       Only real editing commands (execCommand) get through. -->
+<input id="f" type="text">
+<script>
+  const mode = new URLSearchParams(location.search).get("mode") || "react";
+  const el = document.getElementById("f");
+  window.__state = "";
+  let tracked = "";
+  const proto = Object.getPrototypeOf(el);
+  const native = Object.getOwnPropertyDescriptor(proto, "value");
+  Object.defineProperty(el, "value", {
+    configurable: true,
+    get() { return native.get.call(this); },
+    set(v) { tracked = String(v); native.set.call(this, v); },
+  });
+  function render() { if (native.get.call(el) !== window.__state) native.set.call(el, window.__state); }
+  el.addEventListener("input", (e) => {
+    const v = native.get.call(el);
+    if (mode === "react") {
+      if (v !== tracked) { tracked = v; window.__state = v; }
+    } else if (e.isTrusted) {
+      tracked = v; window.__state = v;
+    }
+    render();
+  });
+</script>

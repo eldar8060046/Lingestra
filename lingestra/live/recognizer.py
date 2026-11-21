@@ -65,6 +65,20 @@ class Event:
     learn: Any = None
     # True on the 'sign' event that ANSWERS an open question (tap or fingers): it takes the question's place.
     answered: bool = False
+    # 'sentence' events: the 'sign' events of the words that really are in the message (after undo / clear / skip / picks);
+    # used for the optional "how sure I was" footer (lingestra.output.message). Empty = unknown.
+    word_events: list = field(default_factory=list)
+
+
+class Word(str):
+    """A word of the sentence being built: a plain string that remembers the 'sign' event that produced it
+    (its confidence / latency are read when the message is finished)."""
+    ev = None
+
+    def __new__(cls, label, ev=None):
+        w = super().__new__(cls, label)
+        w.ev = ev
+        return w
 
 
 class Recognizer:
@@ -645,9 +659,10 @@ class Recognizer:
         return res
 
     def _sign(self, label, conf, source, t):
-        self.words.append(label)
+        ev = Event('sign', label, float(conf), 0.0, [], t, source=source)
+        self.words.append(Word(label, ev))
         self.sentence_flushed = False
-        return Event('sign', label, float(conf), 0.0, [], t, source=source)
+        return ev
 
     def _classify(self, piece, t, holds=(), raw_piece=None):
         res = self._personal(piece) if self.matcher.ready else None
@@ -780,9 +795,10 @@ class Recognizer:
             self.sentence_flushed = True
             return []
         s = " ".join(w for w in self.words if isinstance(w, str))      # open-question placeholders are not words
-        self.words = []
+        words, self.words = self.words, []
         self.sentence_flushed = True
-        return [Event('sentence', s, 1.0, 0.0, [], t)]
+        evs = [w.ev for w in words if isinstance(w, Word) and w.ev is not None]
+        return [Event('sentence', s, 1.0, 0.0, [], t, word_events=evs)]
 
     # ------------------------------------------------------------------ public control API
     def suspend(self, flag: bool = True) -> None:
@@ -810,12 +826,14 @@ class Recognizer:
         learn = self._learn_hint(label, self.pending) if src == 'personal' else None
         self.pending = None
         self.picker.reset(); self.finger = (0, 0.0)
+        ev = Event('sign', label, 1.0, 0.0, [], self.last_t, source=src or 'model', learn=learn, answered=True)
+        word = Word(label, ev)
         if hole is not None and any(w is hole for w in self.words):
-            self.words = [label if w is hole else w for w in self.words]    # the answer takes the question's place
+            self.words = [word if w is hole else w for w in self.words]    # the answer takes the question's place
         else:
-            self.words.append(label)
+            self.words.append(word)
         self.sentence_flushed = False
-        return [Event('sign', label, 1.0, 0.0, [], self.last_t, source=src or 'model', learn=learn, answered=True)]
+        return [ev]
 
     def _learn_hint(self, label, pending):
         """Learn from a correction: the confirmed segment may become another example of `label`.

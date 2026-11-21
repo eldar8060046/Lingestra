@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Lingestra</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <main>
+    <h1>Lingestra</h1>
+    <p id="status" class="status" role="status" aria-live="polite"></p>
+    <p id="error" class="error" role="alert" hidden></p>
+
+    <section id="pair-section" aria-labelledby="pair-h">
+      <h2 id="pair-h">Connect to Lingestra</h2>
+      <p class="hint">In Lingestra open Settings, Browser connection, and switch it on. Then type the 6-digit code it shows.</p>
+      <label for="code">Pairing code</label>
+      <input id="code" type="text" inputmode="numeric" autocomplete="off" maxlength="6" pattern="[0-9]{6}" placeholder="123456">
+      <button id="pair" type="button" class="primary">Connect</button>
+    </section>
+
+    <section id="site-section" aria-labelledby="site-h">
+      <h2 id="site-h">This site</h2>
+      <p id="origin" class="origin"></p>
+      <label class="check"><input id="enable" type="checkbox"> <span>Enable on this site</span></label>
+      <label class="check"><input id="password" type="checkbox"> <span>Allow typing into password fields on this site</span></label>
+      <p class="warn">Password fields stay blocked unless you turn this on for this site only.</p>
+      <label class="check"><input id="panel-show" type="checkbox"> <span>Show the mini dashboard on this site</span></label>
+      <button id="reset-pos" type="button">Reset position</button>
+    </section>
+
+    <section id="control-section" aria-labelledby="ctl-h" hidden>
+      <h2 id="ctl-h">Lingestra controls</h2>
+      <p id="app-status" class="hint"></p>
+      <p id="camera-mode" class="hint"></p>
+      <label for="delivery">Send text to</label>
+      <select id="delivery"><option value="clipboard">Clipboard only</option><option value="browser">Browser text field</option></select>
+      <label for="meta_mode">Extra information</label>
+      <select id="meta_mode"><option value="off">Off</option><option value="newline">On a new line</option><option value="inline">Inline</option></select>
+      <label for="send_policy">Sending</label>
+      <select id="send_policy"><option value="off">Off</option><option value="auto">Automatic</option><option value="manual">Manual</option></select>
+      <label class="check"><input id="submit" type="checkbox"> <span>Press Send for me after typing</span></label>
+      <p class="hint">Only with "Browser text field". Others in the call see the message at once. Off: it is only typed.</p>
+      <div id="suggestions" class="row" aria-label="Suggestions"></div>
+      <div class="row">
+        <button type="button" data-cmd="undo_last_word">Undo last word</button>
+        <button type="button" data-cmd="clear">Clear</button>
+        <button type="button" data-cmd="send_now">Send now</button>
+        <button type="button" data-cmd="skip">Skip</button>
+        <button type="button" data-cmd="retry">Retry</button>
+      </div>
+    </section>
+
+    <section>
+      <button id="forget" type="button" class="danger" hidden>Forget this computer</button>
+    </section>
+
+    <details>
+      <summary>Advanced</summary>
+      <label for="port">Lingestra port</label>
+      <input id="port" type="number" min="1024" max="65535" placeholder="47615">
+      <button id="save-port" type="button">Save port</button>
+    </details>
+  </main>
+
+  <dialog id="confirm" aria-labelledby="confirm-h">
+    <form method="dialog">
+      <h2 id="confirm-h">Type into password fields?</h2>
+      <p>Lingestra will be able to put text into password fields on <strong id="confirm-origin"></strong>. Only continue if you trust this site and you are the one speaking.</p>
+      <div class="row">
+        <button value="allow" class="danger">Allow</button>
+        <button value="cancel" class="primary" autofocus>Cancel</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,11 @@
+<!doctype html><meta charset="utf-8"><title>SPA that re-renders everything</title>
+<div id="app"><input id="f" type="text"></div>
+<script>
+  // like a framework swapping the whole <body>/<head>: replaces every direct child of <html>
+  window.rerender = () => {
+    const html = document.documentElement;
+    const head = document.createElement("head"), body = document.createElement("body");
+    body.innerHTML = '<div id="app"><input id="f" type="text"></div>';
+    html.replaceChildren(head, body);
+  };
+</script>

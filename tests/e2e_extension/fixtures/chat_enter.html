@@ -1,0 +1,17 @@
+<!doctype html><meta charset="utf-8"><title>chat: Enter sends</title>
+<div id="log"></div>
+<textarea id="f" rows="3" cols="40"></textarea>
+<script>
+  window.__msgs = []; window.__enter = 0;
+  const f = document.getElementById("f"), log = document.getElementById("log");
+  f.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter") return;
+    window.__enter++;
+    if (e.shiftKey) return;                       // Shift+Enter is the newline
+    e.preventDefault();
+    const v = f.value; if (!v.trim()) return;
+    window.__msgs.push(v);
+    const d = document.createElement("div"); d.textContent = v; log.appendChild(d);
+    f.value = "";
+  });
+</script>

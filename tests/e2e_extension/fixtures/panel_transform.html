@@ -1,0 +1,6 @@
+<!doctype html><meta charset="utf-8"><title>transform + overflow hidden ancestors</title>
+<style>
+  html, body { overflow: hidden; }
+  #wrap { transform: translateZ(0) scale(0.5); overflow: hidden; contain: paint; width: 200px; height: 120px; position: relative; filter: blur(0px); }
+</style>
+<div id="wrap"><input id="f" type="text"></div>

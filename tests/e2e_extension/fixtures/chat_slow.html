@@ -1,0 +1,19 @@
+<!doctype html><meta charset="utf-8"><title>chat: Enter sends, but slowly; a Send button would send again</title>
+<div id="log"></div>
+<div><textarea id="f" rows="3" cols="40"></textarea>
+<button id="send" type="button" aria-label="Send a message">Send</button></div>
+<script>
+  window.__msgs = []; window.__enter = 0;
+  const f = document.getElementById("f"), b = document.getElementById("send"), log = document.getElementById("log");
+  function deliver(v) {
+    window.__msgs.push(v);
+    const d = document.createElement("div"); d.textContent = v; log.appendChild(d);
+  }
+  f.addEventListener("keydown", (e) => {          // handled (preventDefault) but the field clears only after 400 ms
+    if (e.key !== "Enter") return;
+    window.__enter++; e.preventDefault();
+    const v = f.value; if (!v.trim()) return;
+    setTimeout(() => { deliver(v); f.value = ""; }, 400);
+  });
+  b.addEventListener("click", () => { const v = f.value; if (v.trim()) { deliver(v); f.value = ""; } });
+</script>

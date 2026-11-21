@@ -1,0 +1,11 @@
+<!doctype html><meta charset="utf-8"><title>hostile page CSS</title>
+<!-- A page that tries to hide / break everything under <html>: a literal `* { display:none }` would hide the page itself,
+     so this one hits every element except the root. Inline !important styles of the panel host must still win. -->
+<style>
+  :not(html) {
+    display: none !important; visibility: hidden !important; opacity: 0 !important; pointer-events: none !important;
+    position: static !important; width: 0 !important; height: 0 !important; overflow: hidden !important;
+    clip-path: inset(50%) !important; transform: scale(0) !important; z-index: -1 !important; filter: blur(9px) !important;
+  }
+</style>
+<input id="f" type="text">

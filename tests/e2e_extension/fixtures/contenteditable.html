@@ -1,0 +1,4 @@
+<!doctype html><meta charset="utf-8"><title>contenteditable</title>
+<div id="f" contenteditable="true" style="white-space: pre-wrap; border: 1px solid #888; min-height: 3em; width: 20em"></div>
+<div id="nested" contenteditable="true"><p id="inner">nested text</p></div>
+<script>window.__enter = 0; document.addEventListener("keydown", e => { if (e.key === "Enter") window.__enter++; }, true);</script>

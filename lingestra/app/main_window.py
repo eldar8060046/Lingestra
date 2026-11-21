@@ -18,8 +18,8 @@ from pathlib import Path
 import numpy as np
 from PySide6.QtCore import QRect, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QFileDialog, QFrame, QHBoxLayout,
-                               QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QPushButton,
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QFrame, QHBoxLayout,
+                               QLabel, QListWidget, QListWidgetItem, QMainWindow, QPushButton,
                                QScrollArea, QSlider, QStackedWidget, QStyledItemDelegate, QVBoxLayout, QWidget)
 
 from ..library import LibraryError, SignLibrary, prepare_animation
@@ -51,6 +51,16 @@ SEND_POLICIES = (
                                    "(after a short countdown)."),
     ("manual", "Send with Space", "Nothing is sent until you press the Space bar (or Send now). The message keeps growing "
                                   "while you sign."))
+# 'Add how sure I was and how fast': a short note after the message text (off by default). Others in the call see it.
+META_CHOICES = (("off", "Off", "Send only my message."),
+                ("newline", "New line", "Put the note on a line of its own under my message."),
+                ("inline", "After the message", "Put the note on the same line, right after my message."))
+# 'Where should the message go?': the desktop clipboard (paste yourself) or straight into the browser extension
+DELIVERY_CHOICES = (("clipboard", "Clipboard", "Copy the message and paste it into the window you have open."),
+                    ("browser", "Browser", "Type the message into the chat box in your browser, using the Lingestra "
+                                           "browser extension. If the browser is not connected I copy it instead."))
+SUBMIT_HINT = ("Only works with Browser. I press Send in the chat for you, so everyone in the call sees "
+               "your message at once. Off: I only type it and you press Send.")
 PILL = {   # kind -> (background, text colour)
     "ready": ("#f1f5f9", "#475569"), "watching": ("#e0f2fe", "#075985"), "working": ("#e0f2fe", "#64748b"),
     "got": ("#dbeafe", "#1d4ed8"),
@@ -70,6 +80,7 @@ class Config:
     source: str = "webcam"
     model: str = str(ROOT / "models" / "demo_family.keras")
     send_mode: str = "clipboard"
+    meta_mode: str = "off"       # 'off' | 'newline' | 'inline': add how sure / how fast to the sent text (a saved choice wins)
     threshold: float = 0.80
     loop: bool = False
     passphrase: str = None
@@ -100,6 +111,7 @@ class MainWindow(QMainWindow):
         self._hole = None                      # index in self.words of the open question's placeholder
         self._answering = None
         self.last_msg = None                   # [text, status-words, ok] of the LAST message only (no log)
+        self.last_meta_text = ""               # 'Confidence 87%   -   Delay 140 ms' of the LAST message ("" = unknown)
         self._signing = False                  # the engine says the hands are in the signing area
         self.settings = {}                     # persisted choices (encrypted store, when available)
         self.section = "talk"
@@ -115,11 +127,24 @@ class MainWindow(QMainWindow):
         self._open_store()
         self._load_settings()
         self.send_policy = self._initial_send_policy()
+        self.meta_mode = self._initial_meta_mode()
+        self.delivery = self._initial_delivery()
+        self.submit_after_typing = self.settings.get("submit_after_typing") is True      # opt-in, default OFF
+        self.allow_preview = self.settings.get("allow_preview") is True      # camera in the browser panel: default OFF
+        self.allow_browser_camera = self.settings.get("allow_browser_camera") is True   # browser owns the camera: default OFF
+        self.camera_source = ("browser" if self.allow_browser_camera and self.settings.get("camera_source") == "browser"
+                              else "local")      # 'local' = this computer's webcam | 'browser' = frames from the extension
+        self._remote = None                      # RemoteFrameSource of the running worker (browser mode only)
+        self._stream_was = False                 # last camera_stream value told to the browser
+        self._init_control()
         self.finger_cal = self._valid_cal(self.settings.get("finger_cal"))     # the signer's taught finger poses
         self._finger_dlg = None
         self._aspect = ASPECT                  # camera frame width / height (the Check window reads fingers in 3D)
         self._open_library()
         self._build()
+        self._start_control_session()
+        self._cam_timer = QTimer(self); self._cam_timer.setInterval(500)
+        self._cam_timer.timeout.connect(self._update_camera_status)    # only runs in browser-camera mode
         self._pill_timer = QTimer(self); self._pill_timer.setSingleShot(True)
         self._pill_timer.timeout.connect(self._pill_back)
         self.set_pill("ready")
@@ -343,6 +368,33 @@ class MainWindow(QMainWindow):
             self.policy_group.addButton(b); self.policy_btns[key] = b; pr.addWidget(b)
             b.clicked.connect(lambda _=False, k=key: self.set_send_policy(k))
         scv.addLayout(pr)
+        scv.addWidget(plain_label("Add how sure I was and how fast:", style=f"font-size:14px;font-weight:bold;color:{theme.MUTED};"))
+        mr = QHBoxLayout(); mr.setSpacing(6)
+        self.meta_group = QButtonGroup(self); self.meta_btns = {}
+        for key, text, tip in META_CHOICES:
+            b = btn(text, "seg", 44); b.setCheckable(True); b.setToolTip(tip); b.setFocusPolicy(Qt.NoFocus)
+            b.setChecked(key == self.meta_mode)
+            self.meta_group.addButton(b); self.meta_btns[key] = b; mr.addWidget(b)
+            b.clicked.connect(lambda _=False, k=key: self.set_meta_mode(k))
+        scv.addLayout(mr)
+        scv.addWidget(hint("Everyone in the meeting will see this note with your message.", 14))
+        scv.addWidget(plain_label("Where should my message go?", style=f"font-size:14px;font-weight:bold;color:{theme.MUTED};"))
+        dr = QHBoxLayout(); dr.setSpacing(6)
+        self.delivery_group = QButtonGroup(self); self.delivery_btns = {}
+        for key, text, tip in DELIVERY_CHOICES:
+            b = btn(text, "seg", 44); b.setCheckable(True); b.setToolTip(tip); b.setFocusPolicy(Qt.NoFocus)
+            b.setChecked(key == self.delivery)
+            self.delivery_group.addButton(b); self.delivery_btns[key] = b; dr.addWidget(b)
+            b.clicked.connect(lambda _=False, k=key: self.set_delivery(k))
+        scv.addLayout(dr)
+        self.submit_cb = TickBox("Press Send for me after typing")
+        self.submit_cb.setFocusPolicy(Qt.NoFocus)         # the Space key must never toggle it by accident
+        self.submit_cb.setChecked(self.submit_after_typing)
+        self.submit_cb.setToolTip(SUBMIT_HINT)
+        self.submit_cb.toggled.connect(self.set_submit_after_typing)
+        scv.addWidget(self.submit_cb)
+        self.submit_hint = hint(SUBMIT_HINT, 14)
+        scv.addWidget(self.submit_hint)
         br = QHBoxLayout(); br.setSpacing(8)
         self.b_send = btn("Send now", "primary", 60, icon_name="send", size_px=19)
         self.b_undo = btn("Undo last word", "", 60); self.b_clear = btn("Clear", "danger", 60)
@@ -360,9 +412,11 @@ class MainWindow(QMainWindow):
         self.last_empty = hint("Nothing sent yet.", 15)
         self.last_text = QLabel(); self.last_text.setWordWrap(True); self.last_text.setTextFormat(Qt.PlainText)
         self.last_text.setStyleSheet(f"font-size:24px;font-weight:bold;color:{theme.TEXT};")
+        self.last_meta = QLabel(); self.last_meta.setTextFormat(Qt.PlainText)
+        self.last_meta.setStyleSheet(f"font-size:15px;color:{theme.MUTED};")
         self.last_status = QLabel(); self.last_status.setTextFormat(Qt.PlainText)
-        hcv.addWidget(self.last_empty); hcv.addWidget(self.last_text); hcv.addWidget(self.last_status)
-        self.last_text.hide(); self.last_status.hide()
+        hcv.addWidget(self.last_empty); hcv.addWidget(self.last_text); hcv.addWidget(self.last_meta); hcv.addWidget(self.last_status)
+        self.last_text.hide(); self.last_status.hide(); self.last_meta.hide()
         v.addWidget(hc)
 
         # technical details (off by default)
@@ -392,25 +446,27 @@ class MainWindow(QMainWindow):
         c1v.addWidget(heading("Camera", 19))
         self.cam_status = plain_label("Starting the camera...", wrap=True, style=f"font-size:15px;color:{theme.MUTED};")
         c1v.addWidget(self.cam_status)
-        self.src_kind = QComboBox(); self.src_kind.setMinimumHeight(46)
-        for data, text in (("webcam", "My webcam"), ("video", "A video file"), ("landmarks", "A practice recording")):
-            self.src_kind.addItem(text, data)
-        kind, _, path = self.cfg.source.partition(":")
-        self.src_kind.setCurrentIndex(max(self.src_kind.findData(kind), 0))
-        self.src_path = QLineEdit(path); self.src_path.setMinimumHeight(44); self.src_path.setPlaceholderText("File")
-        self.b_browse = btn("Choose a file...", "", 44); self.b_browse.clicked.connect(self._browse)
-        self.b_apply = btn("Restart camera", "primary", 48); self.b_apply.clicked.connect(self.restart_worker)
+        # the only source is a webcam; with several cameras attached the user picks one (hidden when there is just one)
+        self._dev_source = self._dev_source_spec(self.cfg.source)     # developer/demo override from --source / Config only
+        self.cam_sel = QComboBox(); self.cam_sel.setMinimumHeight(46)
+        self._fill_cameras()
+        self.b_apply = btn("Restart camera", "primary", 48); self.b_apply.clicked.connect(self._use_webcam)
         self.mirror_cb = TickBox("Mirror my camera (like looking in a mirror)")
         self.mirror_cb.setChecked(True); self.mirror_cb.toggled.connect(lambda on: self.set_mirror(on))
-        self.file_row = QWidget(); fr = QHBoxLayout(self.file_row); fr.setContentsMargins(0, 0, 0, 0)
-        fr.addWidget(self.src_path, 1); fr.addWidget(self.b_browse)
-        self.src_box = QWidget(); sb_ = QVBoxLayout(self.src_box); sb_.setContentsMargins(0, 0, 0, 0)   # technical: only with 'Show technical details'
-        sb_.addWidget(self.src_kind); sb_.addWidget(self.file_row)
-        c1v.addWidget(self.src_box); c1v.addWidget(self.b_apply, 0, Qt.AlignLeft)
+        self.cam_src_sel = QComboBox(); self.cam_src_sel.setMinimumHeight(46)
+        self.cam_src_sel.addItem("This computer's webcam", "local")
+        self.cam_src_sel.addItem("The browser's camera", "browser")
+        self.cam_src_sel.setCurrentIndex(self.cam_src_sel.findData(self.camera_source))
+        self.cam_src_sel.currentIndexChanged.connect(self._camera_source_chosen)
+        self.cam_src_sel.setVisible(self.allow_browser_camera)        # only after the user allowed it (Browser connection card)
+        self.cam_src_note = hint("", 13); self.cam_src_note.setVisible(False)
+        c1v.addWidget(self.cam_src_sel); c1v.addWidget(self.cam_src_note)
+        c1v.addWidget(self.cam_sel); c1v.addWidget(self.b_apply, 0, Qt.AlignLeft)
         c1v.addWidget(self.mirror_cb)
         c1v.addWidget(hint("Mirror also flips the sign pictures and animations, so you can copy them like in a mirror. "
                            "I always read your real, unflipped hands.", 13))
-        self.src_kind.currentIndexChanged.connect(self._src_changed); self._src_changed()
+        self.cam_sel.currentIndexChanged.connect(self._camera_chosen)
+        self.cam_sel.setEnabled(not self._browser_mode_on())
         v.addWidget(c1)
 
         # how sure
@@ -448,7 +504,8 @@ class MainWindow(QMainWindow):
         c3v.addWidget(hint("What happens to a finished message (copy it automatically, send it with the Space bar, or do "
                            "nothing) is chosen with the three buttons under 'My message' on the Talk screen. When I copy a "
                            "message I paste it into the window you have open after a 3 second countdown - so click your "
-                           "chat box during the countdown.", 14))
+                           "chat box during the countdown. 'Add how sure I was and how fast' (same place) adds a short note to the "
+                           "message that everyone in the meeting can see.", 14))
         self.learn_sw = Switch(bool(self.settings.get("learn_corrections", True)))
         self.learn_sw.toggled.connect(self._on_learn_setting)
         c3v.addWidget(_row("Learn from my corrections",
@@ -515,6 +572,9 @@ class MainWindow(QMainWindow):
         self._update_finger_note()
         v.addWidget(cf)
 
+        # browser connection (extension)
+        v.addWidget(self._build_control_card())
+
         # privacy
         c4 = card(); c4v = QVBoxLayout(c4); c4v.setContentsMargins(18, 14, 18, 14); c4v.setSpacing(6)
         c4v.addWidget(heading("Your privacy", 19))
@@ -575,16 +635,49 @@ class MainWindow(QMainWindow):
         self.mirror_cb.blockSignals(True); self.mirror_cb.setChecked(on); self.mirror_cb.blockSignals(False)
         if save:
             self._save_setting("mirror", on)
+        self._control_changed()          # the browser panel shows the same switch (`state.mirror`)
 
     # ------------------------------------------------------------------ settings handlers
-    def _src_changed(self, *_):
-        self.file_row.setVisible(self.src_kind.currentData() != "webcam")
-        self._update_src_box()
+    @staticmethod
+    def _dev_source_spec(spec):
+        """Non-webcam sources (landmarks:/video:) exist only for tests, demos and --source; the Settings page has none."""
+        return spec if spec and spec.startswith(("landmarks:", "video:")) else None
 
-    def _update_src_box(self):
-        # the practice-recording / file chooser is a debugging aid: shown only with technical details
-        # (or when a non-webcam source was explicitly started, so the user can see what is running)
-        self.src_box.setVisible(bool(self.settings.get("tech", False)) or self.src_kind.currentData() != "webcam")
+    @staticmethod
+    def _detect_cameras():
+        """[(camera index, name)] of the attached cameras (Qt device list: cheap, opens nothing)."""
+        import re
+        try:
+            from PySide6.QtMultimedia import QMediaDevices
+            devs = list(QMediaDevices.videoInputs())
+        except Exception:
+            return []
+        out = []
+        for pos, d in enumerate(devs):
+            m = re.search(rb"video(\d+)$", bytes(d.id()))             # Linux: /dev/videoN is the OpenCV index
+            out.append((int(m.group(1)) if m else pos, d.description() or f"Camera {pos}"))
+        return out
+
+    def _fill_cameras(self):
+        """Fill the camera drop-down; restore the saved choice (an unknown / old value falls back to the first camera)."""
+        cams = self._detect_cameras() or [(0, "Camera 0")]
+        multi = len(cams) > 1
+        self.cam_sel.blockSignals(True); self.cam_sel.clear()
+        for i, (idx, name) in enumerate(cams):
+            self.cam_sel.addItem(f"Camera {i + 1}: {name}" if multi else name, idx)
+        try:
+            saved = int(self.settings.get("camera_index", cams[0][0]))
+        except (TypeError, ValueError):
+            saved = cams[0][0]
+        self.cam_sel.setCurrentIndex(max(self.cam_sel.findData(saved), 0))
+        self.cam_sel.blockSignals(False)
+        self.cam_sel.setVisible(multi)
+
+    def _camera_chosen(self, *_):
+        self._save_setting("camera_index", int(self.cam_sel.currentData()))
+        self._dev_source = None
+        if self.worker is not None:
+            self.restart_worker()
 
     def _initial_send_policy(self):
         pol = self.settings.get("send_policy")
@@ -609,6 +702,62 @@ class MainWindow(QMainWindow):
         self.cfg.send_mode = self.send_mode_value()
         self._push_send_policy()
         self._update_send_hint(); self._update_space(); self._refresh_sentence()
+        self._control_changed()
+
+    def _initial_delivery(self):
+        d = self.settings.get("delivery")
+        return d if d in ("clipboard", "browser") else "clipboard"
+
+    def set_delivery(self, mode):
+        """'clipboard' | 'browser' (saved, applied to the worker now)."""
+        if mode not in ("clipboard", "browser"):
+            return
+        self.delivery = mode
+        for k, b in self.delivery_btns.items():
+            b.setChecked(k == mode)
+        self._save_setting("delivery", mode)
+        self._push_delivery()
+        self._control_changed()
+
+    def set_submit_after_typing(self, on):
+        """Opt-in 'Press Send for me after typing' (saved, applied to the worker now, mirrored to the extension)."""
+        if not isinstance(on, bool):
+            on = bool(on)
+        self.submit_after_typing = on
+        if hasattr(self, "submit_cb") and self.submit_cb.isChecked() != on:
+            self.submit_cb.blockSignals(True); self.submit_cb.setChecked(on); self.submit_cb.blockSignals(False)
+        self._save_setting("submit_after_typing", on)
+        self._push_submit()
+        self._control_changed()
+
+    def _push_submit(self):
+        if self.worker is not None and hasattr(self.worker, "submit_after_typing"):
+            self.worker.submit_after_typing = self.submit_after_typing
+
+    def _push_delivery(self):
+        if self.worker is not None and hasattr(self.worker, "delivery"):
+            self.worker.delivery = self.delivery
+
+    def _initial_meta_mode(self):
+        for m in (self.settings.get("meta_mode"), self.cfg.meta_mode):
+            if m in ("off", "newline", "inline"):
+                return m
+        return "off"
+
+    def set_meta_mode(self, mode):
+        """'off' | 'newline' | 'inline' (saved, applied to the worker now)."""
+        if mode not in ("off", "newline", "inline"):
+            return
+        self.meta_mode = self.cfg.meta_mode = mode
+        for k, b in self.meta_btns.items():
+            b.setChecked(k == mode)
+        self._save_setting("meta_mode", mode)
+        self._push_meta_mode()
+        self._control_changed()
+
+    def _push_meta_mode(self):
+        if self.worker is not None and hasattr(self.worker, "meta_mode"):
+            self.worker.meta_mode = self.meta_mode
 
     def _push_send_policy(self):
         w = self.worker
@@ -774,7 +923,6 @@ class MainWindow(QMainWindow):
         self.tech.setVisible(on)
         self.tech_sw.blockSignals(True); self.tech_sw.setChecked(on); self.tech_sw.blockSignals(False)
         self._save_setting("tech", on)
-        self._update_src_box()
 
     def _on_threshold(self, v):
         self.thr_lbl.setText(f"{v / 100:.2f}")
@@ -801,6 +949,7 @@ class MainWindow(QMainWindow):
         self.pill_btn.setVisible(tech_btn)
         if kind not in ("got", "notsure"):
             self.dots_box.hide()
+        self._control_changed()
 
     def _pill_back(self):
         if self.clarify.isVisible() or self.pill_state == "error":
@@ -853,6 +1002,7 @@ class MainWindow(QMainWindow):
             self._update_send_hint()
             self.b_send.setText("Send now (Space)" if self.send_policy == "manual" else "Send now")
         self.b_send.setToolTip("" if has else "Sign something first")
+        self._control_changed()
 
     def send_now(self):
         if self.worker is not None and self.words:
@@ -874,6 +1024,296 @@ class MainWindow(QMainWindow):
         self._refresh_sentence()
         self.clarify.hide(); self.set_pill("ready")
 
+    # ------------------------------------------------------------------ browser extension (local control channel)
+    def _init_control(self):
+        """Create (but do not start) the localhost server: it is OFF unless the user switches it on in Settings."""
+        from ..control.pairing import PairingManager
+        from ..control.server import ControlServer
+        self.session = None
+        self._ext_backend = None
+        self._control_error = ""
+        self.pairing = PairingManager(hashes=self.settings.get("control_tokens"))
+        self.control = ControlServer(self.pairing, self)
+        self.control.connected_changed.connect(lambda _up: self._update_control_ui())
+        self.control.connected_changed.connect(lambda _up: self._update_camera_status())
+        self.control.pairing_changed.connect(self._on_pairing_changed)
+        self._code_timer = QTimer(self); self._code_timer.setInterval(5000)
+        self._code_timer.timeout.connect(self._update_control_ui)      # a code runs out after 5 minutes
+
+    def _start_control_session(self):
+        from ..control.session import SessionController
+        self.session = SessionController(self, self.control, self)
+        self.session.target_changed.connect(lambda _t: self._update_control_ui())
+        self.set_control_enabled(bool(self.settings.get("control_enabled", False)), save=False)
+        self.session.push_now()
+
+    def _extension_backend(self):
+        if self._ext_backend is None:                         # lives on the GUI thread; the worker calls into it
+            from ..control.backend import ExtensionBackend
+            self._ext_backend = ExtensionBackend(self.control, self)
+        return self._ext_backend
+
+    def _control_port(self):
+        from ..control.protocol import DEFAULT_PORT
+        try:
+            port = int(self.settings.get("control_port", DEFAULT_PORT))
+        except (TypeError, ValueError):
+            return DEFAULT_PORT
+        return port if 1024 <= port <= 65535 else DEFAULT_PORT
+
+    def _control_changed(self):
+        """Something the browser extension shows has changed: push a fresh `state` (coalesced)."""
+        if getattr(self, "session", None) is not None:
+            self.session.schedule()
+
+    def control_view(self):
+        """What the extension shows: the sentence so far, the open question's words and a one-word status."""
+        cands = []
+        if self.clarify.isVisibleTo(self.talk_panel):
+            cands = [(str(l), float(c)) for l, c in self.clarify.cands]
+        if cands:
+            status = "unsure"
+        elif self.last_msg is not None and self.last_msg[2] is None:
+            status = "sending"
+        elif self._signing or self.pill_state in ("watching", "working"):
+            status = "listening"
+        else:
+            status = "ready"
+        return {"partial": " ".join(w for w in self.words if w != "..."), "suggestions": cands, "status": status}
+
+    def pick_word(self, label):
+        """The extension picked one of the open question's words (ignored when no such question is open)."""
+        if self.clarify.isVisibleTo(self.talk_panel) and label in [c[0] for c in self.clarify.cands]:
+            self._on_confirm(label)
+
+    def skip_question(self):
+        if self.clarify.isVisibleTo(self.talk_panel):
+            self._on_skip()
+
+    def retry_question(self):
+        if self.clarify.isVisibleTo(self.talk_panel):
+            self._on_repeat()
+
+    def set_allow_preview(self, on, save=True):
+        """'Allow the browser panel to show my camera' (saved, default OFF). Turning it off stops any stream at once;
+        the extension is told through `state` either way."""
+        on = on is True or (not isinstance(on, bool) and bool(on))
+        self.allow_preview = on
+        if hasattr(self, "preview_cb") and self.preview_cb.isChecked() != on:
+            self.preview_cb.blockSignals(True); self.preview_cb.setChecked(on); self.preview_cb.blockSignals(False)
+        if save:
+            self._save_setting("allow_preview", on)
+        self._control_changed()          # the session sees the switch (and ends any stream) and pushes `state`
+
+    # ---- browser camera (the browser owns the webcam and streams JPEGs to the app over the control channel)
+    def _browser_mode_on(self):
+        """Frames come from the browser: allowed AND chosen (the developer --source override still wins)."""
+        return self.allow_browser_camera and self.camera_source == "browser" and not self._dev_source
+
+    def set_allow_browser_camera(self, on, save=True):
+        """'Let the browser provide the camera' (saved, default OFF). Turning it off returns to this computer's webcam."""
+        on = on is True or (not isinstance(on, bool) and bool(on))
+        self.allow_browser_camera = on
+        if hasattr(self, "browser_cam_cb") and self.browser_cam_cb.isChecked() != on:
+            self.browser_cam_cb.blockSignals(True); self.browser_cam_cb.setChecked(on); self.browser_cam_cb.blockSignals(False)
+        if save:
+            self._save_setting("allow_browser_camera", on)
+        if hasattr(self, "cam_src_sel"):
+            self.cam_src_sel.setVisible(on)
+        if not on and self.camera_source == "browser":
+            self.set_camera_source("local", save=save)        # restarts the worker on the physical camera
+        self._control_changed()
+
+    def set_camera_source(self, value, save=True):
+        """'local' | 'browser'. 'browser' needs the allow tick AND a connected browser, else it is refused (the state
+        pushed afterwards corrects the panel). No automatic fallback: only the user / the panel switches back.
+        -> True if the source now equals `value`."""
+        value = value if value in ("local", "browser") else "local"
+        note = ""
+        if value == self.camera_source:
+            pass
+        elif value == "browser" and not (self.allow_browser_camera and self.control.is_connected()):
+            note = ("Turn on \"Let the browser provide the camera\" first." if not self.allow_browser_camera else
+                    "Connect your browser first (Settings > Browser connection), then choose the browser's camera.")
+        else:
+            self.camera_source = value
+            if save:
+                self._save_setting("camera_source", value)
+            self.cam_status_reset()
+            if self.worker is not None:
+                self.restart_worker()                         # releases the physical camera / starts the browser source
+            self._sync_cam_timer()
+        if hasattr(self, "cam_src_sel") and self.cam_src_sel.currentData() != self.camera_source:
+            self.cam_src_sel.blockSignals(True)
+            self.cam_src_sel.setCurrentIndex(self.cam_src_sel.findData(self.camera_source))
+            self.cam_src_sel.blockSignals(False)
+        if hasattr(self, "cam_src_note"):
+            self.cam_src_note.setText(note); self.cam_src_note.setVisible(bool(note))
+        if hasattr(self, "cam_sel"):
+            self.cam_sel.setEnabled(not self._browser_mode_on())
+        self._control_changed()
+        return self.camera_source == value
+
+    def _camera_source_chosen(self, *_):
+        self.set_camera_source(self.cam_src_sel.currentData())
+
+    def push_browser_frame(self, jpeg):
+        """One JPEG from the browser (the session already checked mode + client): hand the newest to the worker's source."""
+        r = self._remote
+        if r is not None:
+            r.push_jpeg(jpeg)
+
+    def browser_camera_streaming(self):
+        """True while browser frames are arriving (the newest is less than 2 s old)."""
+        r = self._remote
+        age = r.last_frame_age() if r is not None else None
+        return age is not None and age < 2.0
+
+    def _browser_status(self):
+        """(text, state) for the camera card in browser mode: 'waiting' | 'working' | 'stopped'."""
+        r = self._remote
+        if r is None or r.frames_received == 0 or not self.control.is_connected():
+            return "Waiting for the browser camera...", "waiting"
+        if self.browser_camera_streaming():
+            return "Browser camera working.", "working"
+        return "Browser camera stopped - open your call page or switch back.", "stopped"
+
+    def cam_status_reset(self):
+        """The camera is (re)starting: show the right first line for the current source."""
+        if not hasattr(self, "cam_status"):
+            return
+        text = "Waiting for the browser camera..." if self._browser_mode_on() else "Starting the camera..."
+        self.cam_status.setText(text); self.cam_status.setStyleSheet(f"font-size:15px;color:{theme.MUTED};")
+
+    def _sync_cam_timer(self):
+        if self._browser_mode_on() and self.worker is not None:
+            self._cam_timer.start()
+            self._update_camera_status()
+        else:
+            self._cam_timer.stop()
+            self._stream_was = False
+
+    def _update_camera_status(self):
+        """Browser mode: keep the status line and the panel's `camera_stream` flag in step with the frames."""
+        if not hasattr(self, "cam_status") or not self._browser_mode_on():
+            return
+        text, st = self._browser_status()
+        if self.cam_status.text() != text:
+            color = {"working": theme.GOOD, "stopped": theme.BAD}.get(st, theme.MUTED)
+            weight = "font-weight:bold;" if st != "waiting" else ""
+            self.cam_status.setText(text); self.cam_status.setStyleSheet(f"font-size:15px;{weight}color:{color};")
+        now = self.browser_camera_streaming()
+        if now != self._stream_was:
+            self._stream_was = now
+            self._control_changed()
+
+    def _build_control_card(self):
+        from ..control.protocol import DEFAULT_PORT
+        cb = card(); v = QVBoxLayout(cb); v.setContentsMargins(18, 14, 18, 14); v.setSpacing(8)
+        v.addWidget(heading("Browser connection", 19))
+        self.control_sw = Switch(False)
+        self.control_sw.toggled.connect(self.set_control_enabled)
+        v.addWidget(_row("Allow a browser extension to connect",
+                         "Lets the Lingestra extension in a browser on THIS computer receive your messages and send "
+                         "simple commands. Nothing outside this computer can connect. Off unless you turn it on.",
+                         self.control_sw))
+        self.preview_cb = TickBox("Allow the browser panel to show my camera")
+        self.preview_cb.setFocusPolicy(Qt.NoFocus)        # the Space key must never toggle it by accident
+        self.preview_cb.setChecked(self.allow_preview)
+        self.preview_cb.toggled.connect(self.set_allow_preview)
+        v.addWidget(self.preview_cb)
+        v.addWidget(hint("The picture only goes to the extension on this computer, is never saved, and is shown "
+                         "only while you switch it on in the panel.", 13))
+        self.browser_cam_cb = TickBox("Let the browser provide the camera")
+        self.browser_cam_cb.setFocusPolicy(Qt.NoFocus)    # the Space key must never toggle it by accident
+        self.browser_cam_cb.setChecked(self.allow_browser_camera)
+        self.browser_cam_cb.toggled.connect(self.set_allow_browser_camera)
+        v.addWidget(self.browser_cam_cb)
+        v.addWidget(hint("Lingestra stops using your webcam and receives the picture from your browser instead, so "
+                         "Google Meet can use the camera too. Needs the Lingestra panel open on your call page.", 13))
+        self.control_port_lbl = hint(f"Port {self._control_port() or DEFAULT_PORT} (this computer only)", 13)
+        v.addWidget(self.control_port_lbl)
+        self.control_status = plain_label("Not connected", style="font-size:16px;font-weight:bold;")
+        v.addWidget(self.control_status)
+        self.control_target_lbl = hint("", 13); v.addWidget(self.control_target_lbl)
+        self.control_code_row = QWidget(); cr = QHBoxLayout(self.control_code_row)
+        cr.setContentsMargins(0, 0, 0, 0); cr.setSpacing(12)
+        self.control_code_lbl = plain_label("", wrap=True, style="font-size:26px;font-weight:bold;")
+        self.b_new_code = btn("New code", "", 46); self.b_new_code.clicked.connect(self.new_pairing_code)
+        cr.addWidget(self.control_code_lbl, 1); cr.addWidget(self.b_new_code)
+        v.addWidget(self.control_code_row)
+        self.control_code_hint = hint("To connect a browser: open the Lingestra extension, choose Pair and type this code. "
+                                      "It works once and for 5 minutes.", 13)
+        v.addWidget(self.control_code_hint)
+        self.b_forget = btn("Forget all browsers", "danger", 46); self.b_forget.clicked.connect(self.forget_browsers)
+        v.addWidget(self.b_forget, 0, Qt.AlignLeft)
+        self._update_control_ui()
+        return cb
+
+    def set_control_enabled(self, on, save=True):
+        """Switch the localhost control server on / off (saved; off by default)."""
+        on = bool(on)
+        self.control_sw.blockSignals(True); self.control_sw.setChecked(on); self.control_sw.blockSignals(False)
+        if save:
+            self._save_setting("control_enabled", on)
+        if on:
+            if self.control.start(self._control_port()):
+                self._control_error = ""
+                if self.pairing.current_code() is None:
+                    self.pairing.new_code()
+            else:
+                self._control_error = "Could not start: the port may be in use by another program."
+            self._code_timer.start()
+        else:
+            self.control.stop(); self.pairing.clear_code(); self._code_timer.stop(); self._control_error = ""
+        self._update_control_ui()
+
+    def new_pairing_code(self):
+        if self.control_sw.isChecked():
+            self.pairing.new_code()
+            self._update_control_ui()
+
+    def forget_browsers(self):
+        self.pairing.forget_all()
+        self.control.disconnect_client()
+        self._save_control_tokens()
+        self._update_control_ui()
+
+    def _save_control_tokens(self):
+        """Persist only the SHA-256 hashes of the paired browsers' tokens (never a token, never the code)."""
+        hashes = self.pairing.export_hashes()
+        if self.settings.get("control_tokens", []) != hashes:
+            self._save_setting("control_tokens", hashes)
+
+    def _on_pairing_changed(self):
+        self._save_control_tokens()
+        self._update_control_ui()
+
+    def _update_control_ui(self):
+        if not hasattr(self, "control_status"):
+            return
+        on = self.control_sw.isChecked()
+        names = {"chrome": "Chrome", "edge": "Edge", "brave": "Brave", "firefox": "Firefox"}
+        if self.control.is_connected():
+            self.control_status.setText("Connected to " + names.get(self.control.browser(), "a browser"))
+            self.control_status.setStyleSheet(f"font-size:16px;font-weight:bold;color:{theme.GOOD};")
+        else:
+            self.control_status.setText(self._control_error or "Not connected")
+            self.control_status.setStyleSheet(f"font-size:16px;font-weight:bold;"
+                                              f"color:{theme.BAD if self._control_error else theme.MUTED};")
+        t = self.session.target if getattr(self, "session", None) is not None else {}
+        if self.control.is_connected() and t.get("kind", "none") != "none":
+            site = "" if t.get("site_enabled") else " (not enabled for this site in the extension)"
+            self.control_target_lbl.setText(f"Last field you clicked: {t['kind']} on {t.get('origin') or 'a page'}{site}")
+        else:
+            self.control_target_lbl.setText("")
+        self.control_target_lbl.setVisible(bool(self.control_target_lbl.text()))
+        self.control_port_lbl.setText(f"Port {self._control_port()} (this computer only)")
+        self.control_code_row.setVisible(on); self.control_code_hint.setVisible(on)
+        code = self.pairing.current_code()
+        self.control_code_lbl.setText(f"{code[:3]} {code[3:]}" if code else "No code - press New code")
+        self.b_forget.setEnabled(self.pairing.has_tokens() or self.control.is_connected())
+
     # ------------------------------------------------------------------ worker control
     def start_worker(self):
         if self.worker is not None:
@@ -881,6 +1321,10 @@ class MainWindow(QMainWindow):
         spec = self._source_spec()
         factory = self.worker_factory
         extra = {}
+        self._remote = None
+        if spec == "browser":                                  # the browser owns the camera: no physical camera is opened
+            from ..live.sources import RemoteFrameSource
+            self._remote = extra["remote_source"] = RemoteFrameSource()
         if factory is None:
             from .worker import RecognitionWorker
             from ..output.chat_sender import FallbackClipboard, SystemClipboard
@@ -889,6 +1333,7 @@ class MainWindow(QMainWindow):
             if getattr(self, "_qt_clipboard", None) is None:      # lives on the GUI thread; the worker calls into it
                 self._qt_clipboard = QtClipboard(self)
             extra["clipboard"] = FallbackClipboard(self._qt_clipboard, SystemClipboard())
+            extra["extension"] = self._extension_backend()
         self.worker = w = factory(spec, self.cfg.model, threshold=self.thr.value() / 100,
                                   send_mode=self.send_mode_value(), loop=self.cfg.loop, store=self.store, **extra)
         w.paused = self.pause.isChecked()
@@ -912,34 +1357,50 @@ class MainWindow(QMainWindow):
         self._push_hold_commit()
         self._push_matching_cores()
         self._push_send_policy()
+        self._push_meta_mode()
+        self._push_delivery()
+        self._push_submit()
         w.start()
         self.set_pill("ready")
+        self._sync_cam_timer()
 
     def stop_worker(self):
+        if getattr(self, "session", None) is not None:
+            self.session.stop_preview()                       # the camera stops: the panel preview ends with it
+        if self._remote is not None:
+            self._remote.close(); self._remote = None         # unblocks a worker waiting for a browser frame
+        self._cam_timer.stop(); self._stream_was = False
         if self.worker is not None:
             self.worker.stop(); self.worker.wait(3000); self.worker = None
 
     def restart_worker(self):
         self.stop_worker()
         self._cam_ok = False
-        self.cam_status.setText("Starting the camera..."); self.cam_status.setStyleSheet(f"font-size:15px;color:{theme.MUTED};")
+        self.cam_status_reset()
         if self._capture is not None:
             self._capture = None; self.stage.go_live()
         self.cfg.send_mode = self.send_mode_value()
         self.set_pill("ready")
         self.start_worker()
 
+    def _use_webcam(self, *_):
+        """The user asked for the camera in Settings: drop any --demo/--source recording override first."""
+        self._dev_source = None
+        self.cfg.loop = False
+        self.restart_worker()
+
     def closeEvent(self, e):
-        self.stop_worker(); super().closeEvent(e)
+        self.stop_worker()
+        self._code_timer.stop(); self.control.stop()
+        super().closeEvent(e)
 
     def _source_spec(self):
-        k = self.src_kind.currentData()
-        return k if k == "webcam" else f"{k}:{self.src_path.text()}"
-
-    def _browse(self):
-        p, _ = QFileDialog.getOpenFileName(self, "Choose a file")
-        if p:
-            self.src_path.setText(p)
+        if self._dev_source:
+            return self._dev_source
+        if self._browser_mode_on():
+            return "browser"
+        idx = self.cam_sel.currentData()
+        return "webcam" if not idx else f"webcam:{int(idx)}"
 
     def _push_label_map(self):
         """Edited output texts reach the recogniser (worker thread) as a plain dict via its queue."""
@@ -980,13 +1441,18 @@ class MainWindow(QMainWindow):
     def on_preview(self, frame, lm):
         if not getattr(self, "_cam_ok", False):
             self._cam_ok = True
-            self.cam_status.setText("Camera working." if self.src_kind.currentData() == "webcam"
-                                    else "Playing your chosen recording.")
-            self.cam_status.setStyleSheet(f"font-size:15px;font-weight:bold;color:{theme.GOOD};")
+            if self._browser_mode_on():
+                self._update_camera_status()                  # browser mode: the status line follows the arriving frames
+            else:
+                self.cam_status.setText("Camera working." if self._dev_source is None
+                                        else "Playing your chosen recording.")
+                self.cam_status.setStyleSheet(f"font-size:15px;font-weight:bold;color:{theme.GOOD};")
         if frame is not None and getattr(frame, "shape", None) is not None and frame.shape[0]:
             self._aspect = frame.shape[1] / frame.shape[0]
         if self._finger_dlg is not None and self._finger_dlg.isVisible():
             self._finger_dlg.feed(lm, self._aspect)                    # raw (un-mirrored) landmarks: what the recogniser sees
+        if self.session is not None:
+            self.session.feed_preview(frame, self.mirror)         # browser panel: only if allowed AND asked AND connected
         if self.stage.camera_visible:          # no point scaling frames nobody sees
             self.camera.update_view(frame, lm)          # mirroring happens inside, on a copy
         if lm is not None and self.pill_state in ("ready", "watching", "working") and not self._pill_timer.isActive():
@@ -1064,20 +1530,29 @@ class MainWindow(QMainWindow):
             elif e.kind == "sentence":
                 self.words.clear(); self._hole = self._answering = None
                 self.clarify.hide()
-                self._add_history(e.label)
+                self._add_history(e.label, getattr(e, "word_events", None))
             if e.latency_ms:
                 self.lat_lbl.setText(f"{e.latency_ms:.0f} ms")
         self._refresh_sentence()
 
     # ---- the last message sent (only the last one is shown)
-    def _add_history(self, text):
+    def _add_history(self, text, word_events=None):
+        from ..output.message import build_meta
         self.last_msg = [text, "Sending...", None]
+        meta = build_meta(word_events)
+        parts = []
+        if meta is not None and meta.confidence_mean is not None:
+            parts.append(f"Confidence {round(meta.confidence_mean * 100):d}%")
+        if meta is not None and meta.latency_ms is not None:
+            parts.append(f"Delay {round(meta.latency_ms):d} ms")
+        self.last_meta_text = "   -   ".join(parts)
         self._show_last()
 
     def _show_last(self, detail=""):
         text, status, ok = self.last_msg
         self.last_empty.hide(); self.last_text.show(); self.last_status.show()
         self.last_text.setText(text); auto_direction(self.last_text, text)
+        self.last_meta.setText(self.last_meta_text); self.last_meta.setVisible(bool(self.last_meta_text))
         mark = "..." if ok is None else ("\u2713" if ok else "\u2717")
         self.last_status.setText(f"{mark}  {status}")
         color = theme.MUTED if ok is None else theme.GOOD if ok else theme.WARN
@@ -1096,6 +1571,7 @@ class MainWindow(QMainWindow):
                       "Cancelled - copied, not pasted" if "cancelled" in d else "Not sent")
         self.last_msg[1] = status; self.last_msg[2] = bool(ok)
         self._show_last(detail)
+        self._control_changed()
 
     def on_countdown(self, left):
         """Visible paste countdown with a Cancel button (the worker re-checks Pause / auto-send too)."""
@@ -1118,6 +1594,8 @@ class MainWindow(QMainWindow):
             text = "Something stopped working. Open Settings and press 'Restart camera'."
         self._pill_timer.stop()
         self._cam_ok = False
+        if self.session is not None:
+            self.session.stop_preview()
         self.cam_status.setText("No camera found - plug it in, then press Restart camera." if "camera" in text
                                 else "Something stopped working - press Restart camera.")
         self.cam_status.setStyleSheet(f"font-size:15px;font-weight:bold;color:{theme.BAD};")

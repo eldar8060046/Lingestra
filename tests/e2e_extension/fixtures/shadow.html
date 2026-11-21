@@ -1,0 +1,6 @@
+<!doctype html><meta charset="utf-8"><title>shadow dom</title>
+<div id="host"></div>
+<script>
+  const root = document.getElementById("host").attachShadow({ mode: "open" });
+  root.innerHTML = '<input id="f" type="text"><div id="ce" contenteditable="true"></div>';
+</script>

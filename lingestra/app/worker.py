@@ -8,14 +8,21 @@ import numpy as np
 from PySide6.QtCore import QThread, Signal
 
 
-def make_source(spec: str, loop_speed=1.0):
-    """'webcam' | 'video:<path>' | 'landmarks:<path>' -> frame source object."""
+def make_source(spec: str, loop_speed=1.0, remote=None):
+    """'webcam' | 'webcam:<index>' | 'video:<path>' | 'landmarks:<path>' | 'browser' -> frame source object.
+    'browser' is the RemoteFrameSource the window created and registered with the worker (`remote`): the browser owns
+    the camera and pushes frames in, so no physical camera is opened. Without one it is an error (never a webcam)."""
     from ..live import sources
+    if spec == "browser":
+        if remote is None:
+            raise RuntimeError("browser camera source is not registered")
+        return remote
     if spec.startswith("video:"):
         return sources.VideoFileSource(spec[6:], speed=loop_speed)
     if spec.startswith("landmarks:"):
         return sources.LandmarkFileSource(spec[10:], speed=loop_speed)
-    return sources.WebcamSource(0)
+    idx = spec[7:] if spec.startswith("webcam:") else ""
+    return sources.WebcamSource(int(idx) if idx.isdigit() else 0)
 
 
 class RecognitionWorker(QThread):
@@ -33,10 +40,16 @@ class RecognitionWorker(QThread):
 
     def __init__(self, source_spec, model_path, threshold=0.80, send_mode="clipboard",
                  loop=False, store=None, parent=None,
-                 countdown_s=3.0, press_enter=False, use_model=None, templates=None, clipboard=None):
+                 countdown_s=3.0, press_enter=False, use_model=None, templates=None, clipboard=None, meta_mode="off",
+                 delivery="clipboard", extension=None, submit_after_typing=False, remote_source=None):
         super().__init__(parent)
+        self._remote_source = remote_source   # RemoteFrameSource for source_spec 'browser' (created by the window)
         self.source_spec, self.model_path = source_spec, model_path
         self.threshold, self.send_mode, self.loop = threshold, send_mode, loop
+        self.meta_mode = meta_mode      # 'off' | 'newline' | 'inline': add "how sure I was / how fast" to the sent text
+        self.delivery = delivery        # 'clipboard' | 'browser': where a finished message goes (live switchable)
+        self.submit_after_typing = bool(submit_after_typing)   # opt-in: also press Send in the browser (live switchable)
+        self._extension = extension     # ExtensionBackend (control/backend.py) or None; registered as 'extension'
         self.paused = False             # 'Pause sending' toggle (plain bool; atomic enough)
         self.store = store
         self.countdown_s, self.press_enter = countdown_s, press_enter
@@ -60,7 +73,10 @@ class RecognitionWorker(QThread):
     def skip(self): self._cmds.put(("skip", None))
     def flush(self): self._cmds.put(("flush", None))
     def set_threshold(self, v): self._cmds.put(("threshold", float(v)))
-    def stop(self): self._stop = True
+    def stop(self):
+        self._stop = True
+        if self._remote_source is not None:
+            self._remote_source.close()          # unblocks a worker that is waiting for a browser frame
     def cancel_send(self): self._cancel_send = True      # stops a paste countdown in progress
     def start_capture(self):
         self.capture_gen += 1
@@ -128,15 +144,19 @@ class RecognitionWorker(QThread):
                 self.learn_skipped.emit(str(hint.get("reason", "")))
         for e in evs:
             if e.kind == "sentence" and e.label:
-                self._send(e.label)
+                self._send(e.label, getattr(e, "word_events", None))
 
-    def _send(self, text):
+    def _send(self, text, word_events=None):
         if self.send_mode == "none" or self.paused:
             self.sent.emit(text, False, "not sent (paused)" if self.paused else "not sent (send mode: none)")
             return
         self._cancel_send = False
         try:
-            res = self._sender.send(text)
+            from ..output.message import build_meta
+            meta = build_meta(word_events) if self.meta_mode != "off" else None
+            res = self._router.send(text, meta, self.meta_mode,
+                                    backend="extension" if self.delivery == "browser" else "clipboard",
+                                    submit=self.delivery == "browser" and self.submit_after_typing is True)
             self.sent.emit(text, bool(res.ok), f"{res.method}: {res.detail}")
         except Exception as ex:
             self.sent.emit(text, False, f"send error: {ex}")
@@ -147,6 +167,7 @@ class RecognitionWorker(QThread):
         try:
             from ..live.recognizer import Recognizer
             from ..output.chat_sender import ChatSender
+            from ..output.router import ChatSenderBackend, DeliveryRouter
             rec = Recognizer(self.model_path, threshold=self.threshold, use_model=self.use_model,
                              continuous=self.continuous)
             rec.learning = self.learning
@@ -164,6 +185,10 @@ class RecognitionWorker(QThread):
             self._sender.should_abort = lambda: (self._cancel_send or self.paused or self._stop
                                                  or self.send_mode == "none")
             self._sender.on_tick = lambda left: self.countdown.emit(float(left))
+            backends = {"clipboard": ChatSenderBackend(self._sender)}
+            if self._extension is not None:
+                backends["extension"] = self._extension      # browser extension; any failure falls back to the clipboard
+            self._router = DeliveryRouter(backends, default="clipboard", fallback="clipboard")
         except Exception as ex:
             self.failed.emit(f"startup failed: {ex}")
             return
@@ -178,12 +203,13 @@ class RecognitionWorker(QThread):
             if st is not None:
                 self.capture_result.emit(st, float(fps), int(gen))
 
+        loop = self.loop and self.source_spec != "browser"     # a closed browser source never restarts
         recent = []                      # rolling landmark window for saving unknown signs
         last_prev = 0.0
         try:
             while not self._stop:
-                src = make_source(self.source_spec)
-                is_live = self.source_spec == "webcam"
+                src = make_source(self.source_spec, remote=self._remote_source)
+                is_live = self.source_spec.startswith("webcam") or self.source_spec == "browser"
                 wall0 = t0 = None
                 if cap["on"]:            # source restarted (loop): timestamps jumped back
                     from ..live.recorder import RecState
@@ -282,10 +308,10 @@ class RecognitionWorker(QThread):
                         self.stats.emit(rec.stats())
                 if hasattr(src, "close"):
                     src.close()
-                if cap["on"] and not (self.loop and not self._stop):
+                if cap["on"] and not (loop and not self._stop):
                     from ..live.recorder import RecState
                     end_capture(RecState("failed", "Source ended before the sign was captured", 0.0, 0), 25.0)
-                if not (self.loop and not self._stop):
+                if not (loop and not self._stop):
                     break
                 self._handle_events(rec.flush_sentence(), np.asarray(recent))
         except Exception as ex:

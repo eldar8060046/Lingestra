@@ -79,7 +79,8 @@ class FakeWorker(QObject):
     capture_state = Signal(object); capture_result = Signal(object, float)
     def __init__(self, *a, **k):
         super().__init__(); self.calls = []; self.paused = False; self.label_map = None
-        self.templates = None; self.send_mode = k.get("send_mode", "clipboard")
+        self.spec = a[0] if a else None; self.remote_source = k.get("remote_source")      # 'browser' source (RemoteFrameSource)
+        self.templates = None; self.send_mode = k.get("send_mode", "clipboard"); self.meta_mode = "off"; self.delivery = "clipboard"; self.submit_after_typing = False
     def start_capture(self): self.calls.append(("start_capture",))
     def cancel_capture(self): self.calls.append(("cancel_capture",))
     def set_label_map(self, m): self.label_map = dict(m); self.calls.append(("label_map", dict(m)))

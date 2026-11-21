@@ -1,0 +1,7 @@
+<!doctype html><meta charset="utf-8"><title>chat: nothing can send</title>
+<div id="log"></div>
+<textarea id="f" rows="3" cols="40"></textarea>
+<script>
+  window.__msgs = []; window.__enter = 0;
+  document.addEventListener("keydown", (e) => { if (e.key === "Enter") window.__enter++; }, true);
+</script>

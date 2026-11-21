@@ -1,0 +1,19 @@
+<!doctype html><meta charset="utf-8"><title>chat: only the Send button sends</title>
+<div id="log"></div>
+<div class="bar">
+  <div id="f" contenteditable="true" role="textbox" style="min-height:2em;border:1px solid #888"></div>
+  <button id="send" type="button" aria-label="Send a message" disabled>&gt;</button>
+</div>
+<script>
+  window.__msgs = []; window.__enter = 0;
+  const f = document.getElementById("f"), b = document.getElementById("send"), log = document.getElementById("log");
+  f.addEventListener("keydown", (e) => { if (e.key === "Enter") window.__enter++; });   // Enter does nothing here
+  // like Google Meet: the button only becomes enabled a moment after the field has text
+  f.addEventListener("input", () => { setTimeout(() => { b.disabled = !f.textContent.trim(); }, 60); });
+  b.addEventListener("click", () => {
+    const v = f.textContent; if (!v.trim()) return;
+    window.__msgs.push(v);
+    const d = document.createElement("div"); d.textContent = v; log.appendChild(d);
+    f.textContent = ""; b.disabled = true;
+  });
+</script>

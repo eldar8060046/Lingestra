@@ -1,0 +1,44 @@
+<!doctype html><meta charset="utf-8"><title>rich chat-like editor</title>
+<!-- A chat composer: contenteditable + input listener that mirrors the draft and enables a Send button.
+     mode=exec (default): plain editor, only real editing commands work (execCommand).
+     mode=beforeinput: Lexical/Slate-like, handles beforeinput itself and cancels it.
+     mode=paste-only: execCommand is disabled and beforeinput is untouched; a paste handler inserts text.
+     mode=none: nothing but direct DOM edits works (execCommand disabled, paste ignored). -->
+<div id="f" role="textbox" contenteditable="true" style="border: 1px solid #888; min-height: 3em; width: 20em"></div>
+<button id="send" disabled onclick="window.__sent=(window.__sent||0)+1">Send</button>
+<script>
+  const mode = new URLSearchParams(location.search).get("mode") || "exec";
+  const el = document.getElementById("f");
+  window.__sent = 0; window.__enter = 0; window.__draft = ""; window.__inputs = 0;
+  document.addEventListener("keydown", e => { if (e.key === "Enter") window.__enter++; }, true);
+  el.addEventListener("input", () => {
+    window.__inputs++;
+    window.__draft = el.innerText;
+    document.getElementById("send").disabled = !el.textContent.trim();
+  });
+  function rangeInEl() {
+    const sel = getSelection();
+    return sel.rangeCount && el.contains(sel.getRangeAt(0).startContainer) ? sel.getRangeAt(0) : null;
+  }
+  function put(node) {
+    const r = rangeInEl(); if (!r) return;
+    r.deleteContents(); r.insertNode(node); r.setStartAfter(node); r.collapse(true);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+  if (mode === "beforeinput") {
+    el.addEventListener("beforeinput", (e) => {
+      if (e.inputType === "insertText") { e.preventDefault(); put(document.createTextNode(e.data)); }
+      else if (e.inputType === "insertLineBreak") { e.preventDefault(); put(document.createElement("br")); }
+    });
+  }
+  if (mode === "paste-only" || mode === "none") {
+    document.execCommand = () => false;
+  }
+  if (mode === "paste-only") {
+    el.addEventListener("paste", (e) => {
+      e.preventDefault();
+      const lines = e.clipboardData.getData("text/plain").split("\n");
+      lines.forEach((l, i) => { if (i) put(document.createElement("br")); if (l) put(document.createTextNode(l)); });
+    });
+  }
+</script>

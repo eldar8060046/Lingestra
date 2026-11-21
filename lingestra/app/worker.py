@@ -208,7 +208,8 @@ class RecognitionWorker(QThread):
         last_prev = 0.0
         try:
             while not self._stop:
-                src = make_source(self.source_spec, remote=self._remote_source)
+                src = (make_source(self.source_spec, remote=self._remote_source)
+                       if self.source_spec == "browser" else make_source(self.source_spec))
                 is_live = self.source_spec.startswith("webcam") or self.source_spec == "browser"
                 wall0 = t0 = None
                 if cap["on"]:            # source restarted (loop): timestamps jumped back

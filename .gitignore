@@ -1,3 +1,6 @@
 data/user_signs/
 .venv/
 __pycache__/
+graphify-out/
+claude_chatlog/
+venv/

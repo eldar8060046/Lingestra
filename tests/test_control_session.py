@@ -486,3 +486,33 @@ def test_preview_frames_follow_the_mirror_setting_in_local_mode(tmp_path):
     win.on_preview(frame, None)
     assert seen == [True, False, True]
     win.close()
+
+
+def test_session_keeps_via_and_preset_and_resets_them_on_disconnect(sess):
+    host, srv, s, _ = sess
+    t = {"origin": "https://meet.google.com", "kind": "textarea", "site_enabled": True,
+         "via": "preset", "preset": "Google Meet"}
+    srv.target.emit(t)
+    assert s.target == t
+    srv.connected_changed.emit(False)
+    assert "via" not in s.target and "preset" not in s.target and s.target["kind"] == "none"
+
+
+def test_status_line_says_where_text_goes(tmp_path):
+    win = make(tmp_path)
+    win.control.is_connected = lambda: True
+    win.control.browser = lambda: "chrome"
+    base = {"origin": "https://meet.google.com", "kind": "textarea", "site_enabled": True}
+    win.session.target = {**base, "via": "pinned"}
+    win._update_control_ui()
+    assert "pinned box" in win.control_target_lbl.text()
+    win.session.target = {**base, "via": "preset", "preset": "Google Meet"}
+    win._update_control_ui()
+    assert "Google Meet chat box" in win.control_target_lbl.text()
+    win.session.target = {**base, "via": "focus"}
+    win._update_control_ui()
+    assert win.control_target_lbl.text().startswith("Last field you clicked: textarea on https://meet.google.com")
+    win.session.target = dict(base)                                   # old client: no via, same wording
+    win._update_control_ui()
+    assert win.control_target_lbl.text().startswith("Last field you clicked: textarea")
+    win.close()

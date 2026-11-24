@@ -131,6 +131,9 @@ def env(monkeypatch):
     monkeypatch.setattr(W, "make_source", lambda spec, loop_speed=1.0: src)
     import lingestra.output.chat_sender as CS
     monkeypatch.setattr(CS, "ChatSender", FakeSender)
+    from lingestra.app import category_picker as cp          # modal prompts: same patches as test_app_friendly.py
+    monkeypatch.setattr(cp, "ask_duplicate", lambda parent, label, matches: ("new", None))
+    monkeypatch.setattr(cp, "pick_category", lambda parent, library, *a, **k: cp.default_node(library.taxonomy))
     FakeSender.sent = []
     pushed = []                                          # what the recogniser really received (identity of frames)
     orig = R.Recognizer.push_frame

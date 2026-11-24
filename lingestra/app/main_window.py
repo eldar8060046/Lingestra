@@ -166,13 +166,62 @@ class MainWindow(QMainWindow):
             return None
 
     def _open_store(self):
-        if self.store is None:
+        """Open the ONE SecureStore the whole app shares (a re-key makes any other instance stale).
+        A protected store asks for its passphrase first (unless --passphrase gave one); 'Open without my signs' or
+        closing the question continues in the read-only dictionary mode (store_error set, no store)."""
+        self.store_busy = False                   # True while the whole store is being re-keyed
+        self._settings_pending = False
+        if self.store is not None:
+            return
+        from ..security.store import SecureStore, StoreLocked, WrongPassphrase
+        passphrase, wrong = self.cfg.passphrase, False
+        try:
+            protected = SecureStore.peek_protection(self.cfg.store_dir) == "passphrase"
+        except Exception:
+            protected = False
+        can_ask = QApplication.instance() is not None
+        while True:
+            if protected and not passphrase:
+                if not can_ask:
+                    self.store_error = ("Your signs are locked with a passphrase. You can look at signs, "
+                                        "but new signs cannot be saved.")
+                    return
+                passphrase = self._ask_unlock(wrong)
+                if not passphrase:                    # cancelled or 'Open without my signs'
+                    self.store_error = ("Your signs stay locked. You can look at signs, but new signs cannot be "
+                                        "saved. Restart Lingestra and type your passphrase to open them.")
+                    return
             try:
-                from ..security.store import SecureStore
-                self.store = SecureStore(self.cfg.store_dir, passphrase=self.cfg.passphrase)
+                self.store = SecureStore(self.cfg.store_dir, passphrase=passphrase or None)
+                return
+            except (WrongPassphrase, StoreLocked) as ex:
+                if not protected:
+                    if passphrase:                    # --passphrase for a store that has none: open it normally
+                        passphrase = None
+                        continue
+                    self.store_error = (f"The safe storage could not be opened ({ex}). You can look at signs, "
+                                        "but new signs cannot be saved.")
+                    return
+                passphrase, wrong = None, True        # ask again (a wrong --passphrase falls through to the prompt)
+                if not can_ask:
+                    self.store_error = ("That passphrase is not right, so your signs stay locked. You can look at "
+                                        "signs, but new signs cannot be saved.")
+                    return
             except Exception as ex:
                 self.store_error = (f"The safe storage could not be opened ({ex}). You can look at signs, "
                                     "but new signs cannot be saved.")
+                return
+
+    def _ask_unlock(self, wrong=False):
+        """Show the unlock question. Returns the typed passphrase, or None (cancel / 'Open without my signs').
+        A seam for tests: they replace this method instead of running a modal dialog."""
+        from PySide6.QtWidgets import QDialog
+        from .passphrase_dialogs import UnlockDialog
+        dlg = UnlockDialog(wrong=wrong, parent=self if self.isVisible() else None)
+        try:
+            return dlg.passphrase() if dlg.exec() == QDialog.Accepted else None
+        finally:
+            dlg.field.clear(); dlg.deleteLater()
 
     def _load_settings(self):
         if self.store is not None and hasattr(self.store, "load_settings"):
@@ -183,6 +232,9 @@ class MainWindow(QMainWindow):
 
     def _save_setting(self, key, value):
         self.settings[key] = value
+        if self.store_busy:                       # a re-key is running: written right after it (see _finish_rekey)
+            self._settings_pending = True
+            return
         if self.store is not None and hasattr(self.store, "save_settings"):
             try:
                 self.store.save_settings(dict(self.settings))
@@ -574,6 +626,9 @@ class MainWindow(QMainWindow):
 
         # browser connection (extension)
         v.addWidget(self._build_control_card())
+
+        # passphrase
+        v.addWidget(self._build_passphrase_card())
 
         # privacy
         c4 = card(); c4v = QVBoxLayout(c4); c4v.setContentsMargins(18, 14, 18, 14); c4v.setSpacing(6)
@@ -1250,6 +1305,167 @@ class MainWindow(QMainWindow):
         self._update_control_ui()
         return cb
 
+    # ------------------------------------------------------------------ optional app passphrase
+    def _build_passphrase_card(self):
+        cb = card(); v = QVBoxLayout(cb); v.setContentsMargins(18, 14, 18, 14); v.setSpacing(8)
+        v.addWidget(heading("Protect my signs with a passphrase", 19))
+        self.pass_state = plain_label("", wrap=True, style="font-size:16px;font-weight:bold;")
+        v.addWidget(self.pass_state)
+        v.addWidget(hint("Off by default: your signs open when you start Lingestra. With a passphrase on, you type it at "
+                         "every start and your signs stay locked without it. There is no way to recover your signs if "
+                         "you forget it.", 13))
+        row = QHBoxLayout(); row.setSpacing(8)
+        self.b_pass_set = btn("Set passphrase...", "primary", 46); self.b_pass_set.clicked.connect(self.on_set_passphrase)
+        self.b_pass_change = btn("Change...", "", 46); self.b_pass_change.clicked.connect(self.on_change_passphrase)
+        self.b_pass_off = btn("Turn off...", "danger", 46); self.b_pass_off.clicked.connect(self.on_turn_off_passphrase)
+        for b in (self.b_pass_set, self.b_pass_change, self.b_pass_off):
+            row.addWidget(b)
+        row.addStretch(1); v.addLayout(row)
+        self.pass_note = plain_label("", wrap=True, style="font-size:14px;")
+        self.pass_note.setVisible(False); v.addWidget(self.pass_note)
+        self._rekey = None; self._rekey_dlg = None; self._rekey_kind = ""
+        self._update_passphrase_ui()
+        return cb
+
+    def passphrase_state(self):
+        """'none' | 'passphrase' | None (no store is open: locked or unavailable)."""
+        st = self.store
+        try:
+            return st.protection() if st is not None and hasattr(st, "protection") else None
+        except Exception:
+            return None
+
+    def _update_passphrase_ui(self):
+        if not hasattr(self, "pass_state"):
+            return
+        state = self.passphrase_state()
+        if state == "passphrase":
+            text, color = "On: your signs are locked with a passphrase", theme.GOOD
+        elif state == "none":
+            text, color = "Off: your signs open without a passphrase", theme.MUTED
+        else:
+            text, color = "Not available: your signs are not open right now", theme.MUTED
+        self.pass_state.setText(text)
+        self.pass_state.setStyleSheet(f"font-size:16px;font-weight:bold;color:{color};")
+        idle = not self.store_busy
+        self.b_pass_set.setEnabled(idle and state == "none")
+        self.b_pass_change.setEnabled(idle and state == "passphrase")
+        self.b_pass_off.setEnabled(idle and state == "passphrase")
+
+    def _pass_say(self, text, err=False):
+        self.pass_note.setText(text); self.pass_note.setVisible(bool(text))
+        self.pass_note.setStyleSheet(f"font-size:14px;font-weight:bold;color:{theme.BAD if err else theme.GOOD};")
+
+    def _prompt_passphrase(self, kind):
+        """kind: 'set' | 'change' | 'off'. Returns (new, old) typed by the user, or None when cancelled.
+        A seam for tests: they replace this method instead of running a modal dialog."""
+        from PySide6.QtWidgets import QDialog
+        from .passphrase_dialogs import SetPassphraseDialog, TurnOffPassphraseDialog
+        dlg = TurnOffPassphraseDialog(self) if kind == "off" else SetPassphraseDialog(change=(kind == "change"), parent=self)
+        try:
+            return dlg.values() if dlg.exec() == QDialog.Accepted else None
+        finally:
+            for f in (dlg.new, dlg.old, dlg.confirm):
+                if f is not None:
+                    f.clear()
+            dlg.deleteLater()
+
+    def on_set_passphrase(self):
+        self._passphrase_flow("set")
+
+    def on_change_passphrase(self):
+        self._passphrase_flow("change")
+
+    def on_turn_off_passphrase(self):
+        self._passphrase_flow("off")
+
+    def _passphrase_flow(self, kind):
+        want = "none" if kind == "set" else "passphrase"
+        if self.store_busy or self.passphrase_state() != want:
+            return False
+        if self._capture is not None:
+            self._pass_say("Finish or cancel the recording first, then try again.", err=True); return False
+        vals = self._prompt_passphrase(kind)
+        if not vals:
+            return False
+        new, old = vals
+        return self.start_rekey(None if kind == "off" else new, old)
+
+    def start_rekey(self, new, old=None):
+        """Turn the passphrase on / change it (new = text) or off (new = None) in a background thread. The whole app
+        works on the SAME store instance, so nothing else is touched until it is finished."""
+        from .passphrase_dialogs import RekeyThread
+        from PySide6.QtWidgets import QProgressDialog
+        if self.store_busy or self.store is None:
+            return False
+        self._rekey_kind = "off" if new is None else ("change" if self.passphrase_state() == "passphrase" else "set")
+        self._set_store_busy(True)
+        self._pass_say("")
+        dlg = QProgressDialog("Protecting your signs. Please wait and do not close Lingestra...", "", 0, 0, self)
+        dlg.setWindowTitle("Please wait"); dlg.setCancelButton(None); dlg.setWindowModality(Qt.WindowModal)
+        dlg.setMinimumDuration(0); dlg.setAutoClose(False); dlg.setAutoReset(False)
+        dlg.setWindowFlag(Qt.WindowCloseButtonHint, False)
+        dlg.show()
+        self._rekey_dlg = dlg
+        t = self._rekey = RekeyThread(self.store, new, old, self)
+        t.progressed.connect(self._on_rekey_progress)
+        t.succeeded.connect(lambda: self._finish_rekey(None))
+        t.failed.connect(self._finish_rekey)
+        t.start()
+        return True
+
+    def _on_rekey_progress(self, done, total):
+        if self._rekey_dlg is not None and total > 0:
+            self._rekey_dlg.setMaximum(total); self._rekey_dlg.setValue(min(done, total))
+
+    def _set_store_busy(self, on):
+        """While the store is re-keyed nothing may read or write it: library editing is switched off (the same
+        'editable' flag the read-only mode uses), the tabs are disabled and the recognition worker gets no store."""
+        on = bool(on)
+        if on == self.store_busy:
+            return
+        self.store_busy = on
+        if on:
+            self._editable_was = self.editable
+            self.editable = False
+            self._worker_store = getattr(self.worker, "store", None) if self.worker is not None else None
+            if self._worker_store is not None:
+                self.worker.store = None                  # the recogniser stops saving unknown signs for now
+        else:
+            self.editable = self._editable_was
+            if self.worker is not None and getattr(self, "_worker_store", None) is not None:
+                self.worker.store = self.store
+            self._worker_store = None
+        for tab in (getattr(self, "lib_tab", None), getattr(self, "new_tab", None)):
+            if tab is not None:
+                tab.editable = self.editable
+        if hasattr(self, "panels"):
+            self.panels.setEnabled(not on)
+        self._update_passphrase_ui()
+
+    def _finish_rekey(self, ex):
+        from .passphrase_dialogs import friendly_failure
+        kind = self._rekey_kind
+        t, self._rekey = self._rekey, None
+        if t is not None:
+            t.wait(2000); t.deleteLater()
+        if self._rekey_dlg is not None:
+            self._rekey_dlg.close(); self._rekey_dlg.deleteLater(); self._rekey_dlg = None
+        self._set_store_busy(False)
+        if self._settings_pending and self.store is not None:       # choices made while the re-key ran
+            self._settings_pending = False
+            try:
+                self.store.save_settings(dict(self.settings))
+            except Exception:
+                pass
+        if ex is None:
+            self._pass_say({"set": "The passphrase is on. Your signs are locked with it.",
+                            "change": "Your passphrase was changed.",
+                            "off": "The passphrase is off. Your signs open without it."}.get(kind, "Done."))
+        else:
+            self._pass_say(friendly_failure(ex), err=True)
+        self._update_passphrase_ui()
+
     def set_control_enabled(self, on, save=True):
         """Switch the localhost control server on / off (saved; off by default)."""
         on = bool(on)
@@ -1304,7 +1520,13 @@ class MainWindow(QMainWindow):
         t = self.session.target if getattr(self, "session", None) is not None else {}
         if self.control.is_connected() and t.get("kind", "none") != "none":
             site = "" if t.get("site_enabled") else " (not enabled for this site in the extension)"
-            self.control_target_lbl.setText(f"Last field you clicked: {t['kind']} on {t.get('origin') or 'a page'}{site}")
+            origin = t.get("origin") or "a page"
+            if t.get("via") == "pinned":
+                self.control_target_lbl.setText(f"Text goes to the pinned box on {origin}{site}")
+            elif t.get("via") == "preset" and t.get("preset"):
+                self.control_target_lbl.setText(f"Text goes to the {t['preset']} chat box on {origin}{site}")
+            else:
+                self.control_target_lbl.setText(f"Last field you clicked: {t['kind']} on {origin}{site}")
         else:
             self.control_target_lbl.setText("")
         self.control_target_lbl.setVisible(bool(self.control_target_lbl.text()))
@@ -1390,6 +1612,8 @@ class MainWindow(QMainWindow):
         self.restart_worker()
 
     def closeEvent(self, e):
+        if self.store_busy:                                   # never interrupt a re-key
+            e.ignore(); return
         self.stop_worker()
         self._code_timer.stop(); self.control.stop()
         super().closeEvent(e)
@@ -1728,6 +1952,8 @@ class MainWindow(QMainWindow):
 
     def begin_capture(self, mode="new", id_=None, name=""):
         w = self.worker
+        if self.store_busy:
+            self.new_tab.say("I am protecting your signs right now. Please wait a moment.", err=True); return
         if not self.editable:
             self.new_tab.say("I can't save signs right now because the safe storage could not be opened.", err=True); return
         if w is not None and hasattr(w, "isRunning") and not w.isRunning():
@@ -1798,8 +2024,22 @@ class MainWindow(QMainWindow):
             if c["mode"] == "new":
                 if not name:
                     self.stage.set_review_message("Please type the word for this sign first."); return
-                id_ = lib.add_recorded(name, c["clip"], fps=c["fps"])
-                msg = f"Saved '{name}' as a new sign."
+                from . import category_picker as cp
+                choice = cp.check_duplicate(self, lib, name)                 # same word already has a sign?
+                if choice is None:
+                    return
+                if choice[0] == "take":
+                    id_ = choice[1]; n = lib.add_take(id_, c["clip"], fps=c["fps"])
+                    msg = f"Saved example {n + 1} of '{lib.get(id_).label}'."
+                else:
+                    # a recording started from 'Record a new sign' in My signs has id "" (the other flows use None)
+                    dflt = self.lib_tab.selected_category_node() if c.get("id") == "" else None
+                    node = cp.pick_category(self, lib, "Where should this sign go?",
+                                            f"Choose the category for '{name}'.", dflt)
+                    if node is None:
+                        return
+                    id_ = cp.add_recorded_in(lib, name, c["clip"], node, fps=c["fps"])
+                    msg = f"Saved '{name}' as a new sign."
             elif c["mode"] == "replace":
                 id_ = c["id"]; lib.replace_animation(id_, c["clip"], fps=c["fps"])
                 msg = "Saved your new recording of this sign."

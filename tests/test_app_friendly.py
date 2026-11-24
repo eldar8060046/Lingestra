@@ -230,7 +230,7 @@ def test_mirror_flips_camera_icons_pending_and_animation_not_worker_input(win):
 
 
 # ------------------------------------------------------------------ pending cards: 'Add as new sign'
-def test_add_as_new_sign_from_pending_card(win):
+def test_add_as_new_sign_from_pending_card(win, monkeypatch):
     win.store.save_unknown(clip(5), {"confidence": 0.4}); win.new_tab.refresh()
     nt = win.new_tab; card = nt.cards[0]
     assert card.b_add.text() == "Add as new sign" and card.b_merge.text() == "Add to an existing sign"
@@ -245,6 +245,8 @@ def test_add_as_new_sign_from_pending_card(win):
     assert win.worker.templates is not None and any(t["id"] == e.id for t in win.worker.templates)
     # Enter in the name box still works
     win.store.save_unknown(clip(6), {}); nt.refresh()
+    from lingestra.app import category_picker as cp         # CHANGED: 'Uncle' exists -> the same-word prompt appears; answer it
+    monkeypatch.setattr(cp, "ask_duplicate", lambda parent, label, matches: ("new", None))
     c2 = nt.cards[0]; c2.name.setText("Uncle"); c2.name.returnPressed.emit()
     assert win.library.search("uncle")[0].source == "recorded"
     # 'record another example' hands over to the teach flow
@@ -294,7 +296,7 @@ def test_search_ignores_chips_and_chips_filter(win):
 
 
 # ------------------------------------------------------------------ screenshots
-def test_screenshots():
+def test_screenshots(monkeypatch):
     docs = ROOT / "docs"; docs.mkdir(exist_ok=True)
     w = make_win("test_store_friendly_shots", seen_help=False)
     try:
@@ -352,6 +354,9 @@ def test_screenshots():
         for _ in range(12):
             w.stage.advance(0.04)
         pump(timeout=0.3); assert w.grab().save(str(docs / "ui_teach_review.png"))
+        from lingestra.app import category_picker as cp     # CHANGED: Keep asks the same-word question and the category
+        monkeypatch.setattr(cp, "ask_duplicate", lambda parent, label, matches: ("new", None))
+        monkeypatch.setattr(cp, "pick_category", lambda parent, library, *a, **k: cp.default_node(library.taxonomy))
         w.stage.name_edit.returnPressed.emit()
         # Settings
         w.show_section("settings"); pump(timeout=0.3)

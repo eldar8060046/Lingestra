@@ -14,7 +14,8 @@ def parse_args(argv=None):
     p.add_argument("--demo", action="store_true",
                    help="replay a landmarks file in a loop (headless screenshots)")
     p.add_argument("--store-dir", default=None, help="SecureStore directory (default: app-data dir)")
-    p.add_argument("--passphrase", default=None, help="SecureStore passphrase (optional)")
+    p.add_argument("--passphrase", default=None, help="SecureStore passphrase (optional; skips the unlock question, but other programs on this "
+                        "computer can see it - normally just type it when Lingestra asks)")
     return p.parse_args(argv)
 
 

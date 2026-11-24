@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (QDialog, QFrame, QMessageBox, QHBoxLayout, QLineE
                                QVBoxLayout, QWidget)
 
 from ..library import LibraryError, prepare_animation
+from . import category_picker as cp
 from . import theme
 from .library_tab import GOAL_EXAMPLES, my_examples
 from .widgets import SkeletonCanvas, auto_direction, btn, card, heading, hint, plain_label
@@ -88,6 +89,9 @@ class PendingCard(QFrame):
         self.name.textChanged.connect(self._name_changed)
         self.name.returnPressed.connect(self.promote)
         v.addWidget(self.name)
+        self.picker = cp.CategoryPicker(tab.lib)               # where the new sign goes (default: My signs)
+        self.picker.setToolTip("The category the new sign is put in")
+        v.addWidget(plain_label("Put it in", style=MUTED)); v.addWidget(self.picker)
         self.b_add = btn("Add as new sign", "primary", 48, size_px=17)
         self.b_add.clicked.connect(self.promote)
         v.addWidget(self.b_add)
@@ -102,7 +106,7 @@ class PendingCard(QFrame):
         self.b_play.clicked.connect(lambda: tab.play_array.emit(self.title(), _anim(self.arr)))
         self.b_merge.clicked.connect(self.merge_dialog); self.b_discard.clicked.connect(self.discard)
         if not tab.editable:
-            for w in (self.name, self.b_merge):
+            for w in (self.name, self.b_merge, self.picker):
                 w.setEnabled(False)
         self._name_changed(self.name.text())
 
@@ -301,7 +305,13 @@ class NewSignsTab(QWidget):
         if not name:
             card.error("Type a name first."); return
         try:
-            nid = self.lib.add_recorded(name, card.arr, notes="captured automatically")
+            choice = cp.check_duplicate(self, self.lib, name)            # the same word may already have a sign
+            if choice is None:
+                return None
+            if choice[0] == "take":
+                self.merge(card, choice[1])                              # another example of that sign
+                return choice[1]
+            nid = cp.add_recorded_in(self.lib, name, card.arr, card.picker.node_id(), notes="captured automatically")
         except LibraryError as ex:
             card.error(str(ex)); return
         except Exception as ex:

@@ -23,6 +23,7 @@ segmentation DP, per-segment open-set re-judging and a preference for the single
 see the section 'Continuous signing' below and docs/recognition.md.
 """
 import os
+from collections import Counter
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -90,6 +91,7 @@ class MatchResult:
     distance: float = np.inf
     threshold: float = np.inf
     ms: float = 0.0
+    variant_id: str | None = None    # id of the sign (variant) that matched best; its label is `label`
 
 
 @dataclass
@@ -116,6 +118,7 @@ class Segment:
     kind: str = "sign"
     candidates: list = field(default_factory=list)
     ratio: float = np.inf        # distance / the label's acceptance threshold
+    variant_id: str | None = None    # id of the sign (variant) that matched best
 
 
 # ----------------------------------------------------------------------------- frame cost
@@ -499,6 +502,14 @@ def _spot_chunk(DX, DM, dlens, Q, cfg):
     return out_d, out_s
 
 
+# ids the library intentionally merges into another sign of the same label (labels.MERGE_TO)
+try:
+    from lingestra.labels import MERGE_TO as _MT
+    _MERGE_IDS = frozenset(str(k) for k in _MT)
+except Exception:                                    # pragma: no cover - labels is optional here
+    _MERGE_IDS = frozenset()
+
+
 # ----------------------------------------------------------------------------- the matcher
 class PersonalMatcher:
     """Holds the prepared templates; `classify(raw)` is one decision per finished sign."""
@@ -506,12 +517,14 @@ class PersonalMatcher:
     def __init__(self, cfg: MatcherConfig | None = None):
         self.cfg = cfg or MatcherConfig()
         self._cache = {}            # (id, take, len, checksum) -> _Seq
+        self._cal_cache = {}        # (id() of each take's _Seq, stacked length, cfg) -> (those _Seq objects, leave-one-out distances)
         self.clear()
 
     def clear(self):
-        self.labels = []            # label per label index
-        self.take_label = np.zeros(0, int)
-        self.thr = np.zeros(0)      # per-label acceptance distance
+        self.labels = []            # label text per CLASS (a class = one sign id = one variant; labels may repeat)
+        self.class_ids = []         # sign id per class (same index as `labels`)
+        self.take_label = np.zeros(0, int)    # class index per template take (name kept for callers)
+        self.thr = np.zeros(0)      # per-class acceptance distance
         self._TX = self._TM = None
         self._lens = np.zeros(0, int)
         self.n_takes = 0
@@ -526,16 +539,52 @@ class PersonalMatcher:
     def ready(self):
         return self.n_takes > 0
 
+    @property
+    def class_label(self):
+        """Output text per class (== `labels`; several classes can share one text when a word has variants)."""
+        return self.labels
+
+    def variant_id(self, i):
+        """Sign id of class `i` (None when unknown, e.g. a hand-made matcher)."""
+        return self.class_ids[i] if 0 <= i < len(self.class_ids) else None
+
+    def classes_of(self, label):
+        """Indices of the classes (variants) whose output text is `label`."""
+        return [k for k, lb in enumerate(self.labels) if lb == label]
+
+    @staticmethod
+    def _class_key(t):
+        if t.get("sign") is not None:
+            return ("sign", str(t["sign"]))
+        if t.get("id") is None:
+            return ("label", str(t.get("label")))
+        return ("id", str(t["id"]))
+
     def set_templates(self, templates):
-        """templates: iterable of dict(id, label, frames=[raw (n,67,3), ...], fps optional)."""
+        """templates: iterable of dict(id, label, frames=[raw (n,67,3), ...], fps optional).
+
+        A class is one SIGN (template id), not one label text: two ids with the same label are two
+        variants (separate calibration, thresholds and scores) and the output is still the label.
+        Takes of one id (also an id passed twice) are pooled. Optional key `sign` overrides the id as
+        class key (templates with equal `sign` pool). Ids in labels.MERGE_TO pool into the first other
+        template of the same label; a template without an id pools by label (the old behaviour)."""
         cfg = self.cfg
-        seqs, tl, labels, seen = [], [], [], {}
+        templates = list(templates or [])
+        first_of = {}
+        for t in templates:
+            if str(t.get("id")) not in _MERGE_IDS:
+                first_of.setdefault(str(t.get("label")), self._class_key(t))
+        seqs, tl, labels, cids, seen = [], [], [], [], {}
         keep = {}
-        for t in templates or []:
+        for t in templates:
             lab = str(t.get("label"))
-            li = seen.setdefault(lab, len(labels))
+            key = self._class_key(t)
+            if str(t.get("id")) in _MERGE_IDS and t.get("sign") is None:
+                key = first_of.get(lab, key)
+            li = seen.setdefault((key, lab), len(labels))
             if li == len(labels):
                 labels.append(lab)
+                cids.append(None if t.get("id") is None else str(t.get("id")))
             fpl = t.get("fps", 25.0)
             for ti, fr in enumerate(t.get("frames") or []):
                 fr = np.asarray(fr)
@@ -555,6 +604,7 @@ class PersonalMatcher:
         if not seqs:
             return
         self.labels = labels
+        self.class_ids = cids
         self.take_label = np.array(tl, int)
         self._TX, self._TM, self._lens = _stack(seqs)
         self._seqs = seqs
@@ -564,23 +614,42 @@ class PersonalMatcher:
         fastspot.warm_up(background=not os.environ.get("LINGESTRA_SYNC_WARM"))   # compile the multi-core kernel (cached on disk)
 
     def _calibrate(self):
-        """Per-label acceptance distance from leave-one-out distances among the label's own takes."""
+        """Per-label acceptance distance from leave-one-out distances among the label's own takes.
+
+        The distances of one class depend only on its own takes (the _Seq objects, in order), the stacked
+        length L (padding rows count in dtw_batch) and cfg, so they are reused while the class's takes are
+        the very same objects (the prepare cache hands out one object per unchanged take) and recomputed
+        otherwise. Only classes of the current template set are kept."""
+        import dataclasses
         cfg = self.cfg
         thr = np.full(len(self.labels), cfg.default_thr)
-        loo = {}
+        loo, by_class = {}, {}
+        n_cls = Counter(self.labels)
+        L = self._TX.shape[1]
+        cfg_key = dataclasses.astuple(cfg)
+        used = {}
         for li in range(len(self.labels)):
             idx = np.nonzero(self.take_label == li)[0]
             if len(idx) < 2:
                 continue
-            ds = []
-            for qi in idx:
-                others = idx[idx != qi]
-                d = dtw_batch(self._TX[others], self._TM[others], self._lens[others], self._seqs[qi], cfg)
-                ds.append(float(d.min()))
-            loo[self.labels[li]] = ds
+            seqs = tuple(self._seqs[qi] for qi in idx)
+            ck = (tuple(id(q) for q in seqs), L, cfg_key)
+            hit = self._cal_cache.get(ck)
+            if hit is not None and all(a is b for a, b in zip(hit[0], seqs)):
+                ds = list(hit[1])
+            else:
+                ds = []
+                for qi in idx:
+                    others = idx[idx != qi]
+                    d = dtw_batch(self._TX[others], self._TM[others], self._lens[others], self._seqs[qi], cfg)
+                    ds.append(float(d.min()))
+            used[ck] = (seqs, tuple(ds))
+            loo[self.labels[li] if n_cls[self.labels[li]] == 1 else f"{self.labels[li]}#{self.variant_id(li) or li}"] = ds
+            by_class[self.variant_id(li) or li] = ds
             thr[li] = float(np.clip(cfg.thr_margin * max(ds), cfg.thr_lo, cfg.thr_hi))
+        self._cal_cache = used
         self.thr = thr
-        self.calibration = {"loo": loo, "default_thr": cfg.default_thr}
+        self.calibration = {"loo": loo, "by_class": by_class, "default_thr": cfg.default_thr}
 
 
     # ------------------------------------------------------------------ continuous signing
@@ -624,9 +693,11 @@ class PersonalMatcher:
         cands = list(res.candidates)
         ru = cands[1][0] if len(cands) > 1 else None
         if res.kind == "sign":
-            return Segment(res.label, a, b - 1, res.distance, res.confidence, ru, False, "sign", cands, self._ratio(res))
+            return Segment(res.label, a, b - 1, res.distance, res.confidence, ru, False, "sign", cands, self._ratio(res),
+                           res.variant_id)
         if res.kind == "clarify":
-            return Segment(res.label, a, b - 1, res.distance, res.confidence, ru, True, "clarify", cands, self._ratio(res))
+            return Segment(res.label, a, b - 1, res.distance, res.confidence, ru, True, "clarify", cands, self._ratio(res),
+                           res.variant_id)
         return Segment(None, a, b - 1, res.distance, 0.0, cands[0][0] if cands else None, False, "unknown", cands,
                        self._ratio(res))
 
@@ -817,7 +888,7 @@ class PersonalMatcher:
                     and b.start - a.end - 1 <= cfg.same_gap_s * ep.fps):
                 best = a if a.ratio <= b.ratio else b
                 segs[i:i + 2] = [Segment(a.label, a.start, b.end, best.distance, best.confidence, best.runner_up,
-                                         False, "sign", best.candidates, best.ratio)]
+                                         False, "sign", best.candidates, best.ratio, best.variant_id)]
             else:
                 i += 1
         # ... and finally the whole episode against whatever is left of the explanation
@@ -885,6 +956,14 @@ class PersonalMatcher:
             return MatchResult("unknown", None, 0.0)
         r = d / thr
         order = np.argsort(d)
+        if len(set(self.labels)) < len(self.labels):       # variants of one label compete as ONE: the best-scoring survives
+            seen, uniq = set(), []
+            for i in order:
+                lb = self.labels[int(i)]
+                if lb not in seen:
+                    seen.add(lb)
+                    uniq.append(i)
+            order = np.array(uniq, int)
         b = int(order[0])
         conf = lambda i: float(np.clip(1.0 - 0.5 * r[i], 0.0, 1.0))     # noqa: E731
         within = [int(i) for i in order if r[i] <= 1.0]
@@ -892,20 +971,20 @@ class PersonalMatcher:
         if not within:
             return MatchResult("unknown", None, 0.0, cands, float(d[b]), float(thr[b]))
         # the runner-up competes if it is within threshold OR just over it (no hard cliff at the threshold)
-        rivals = [int(i) for i in order[1:] if r[i] <= cfg.near_thr and np.isfinite(d[i])]
+        rivals = [int(i) for i in order if int(i) != within[0] and r[i] <= cfg.near_thr and np.isfinite(d[i])]   # never the accepted sign itself
         j = within[1] if len(within) > 1 else (rivals[0] if rivals else None)
         if j is None or d[within[0]] <= cfg.second_ratio * d[j]:
             i = within[0]
             margin = 1.0 if j is None else min((d[j] / max(d[i], 1e-6) - 1.0) / 0.5, 1.0)
             c = conf(i) * (0.8 + 0.2 * margin) if j is not None else conf(i)
             c = float(np.clip(c, 0.0, 1.0))
-            return MatchResult("sign", self.labels[i], c, cands, float(d[i]), float(thr[i]))
+            return MatchResult("sign", self.labels[i], c, cands, float(d[i]), float(thr[i]), variant_id=self.variant_id(i))
         i = within[0]
         first = [i, j]
         similar = [int(k) for k in order if int(k) not in first and np.isfinite(d[k]) and r[k] <= cfg.sug_ratio]
         ids = (first + similar)[:max(cfg.max_suggest, 2)]
         cl = [(self.labels[k], conf(k) * (0.8 if k in first else 1.0)) for k in ids]
-        return MatchResult("clarify", self.labels[i], cl[0][1], cl, float(d[i]), float(thr[i]))
+        return MatchResult("clarify", self.labels[i], cl[0][1], cl, float(d[i]), float(thr[i]), variant_id=self.variant_id(i))
 
 
 def decode_sequence(episode, templates, cfg: MatcherConfig | None = None, fps=25.0, strictness=1.0):

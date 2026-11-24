@@ -39,6 +39,7 @@ MIN_FRAMES, MAX_FRAMES = 8, 3000
 MAX_AUTO_TAKES = 6          # examples learned from corrections, per sign (oldest dropped first)
 USER_CATEGORY = "My signs"
 _NS, _TAKES = "library", "lib_takes"
+TAKE_CACHE_MB = 256         # decrypted takes kept for templates() (read-only copies); 0 = no cache. Entries that do not fit are simply not kept.
 _AR_STRIP = re.compile("[ً-ٰٟـۖ-ۭ]")
 _AR_MAP = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا", "ى": "ي", "ی": "ي", "ئ": "ي",
                          "ة": "ه", "ؤ": "و", "ک": "ك"})
@@ -63,6 +64,8 @@ class SignEntry:
     hidden: bool = False
     model_class: str | None = None
     auto: int = 0                 # examples learned automatically from corrections (part of `takes`)
+    node_id: str | None = None    # taxonomy node the sign sits in (`category` is that node's name)
+    path: tuple = ()              # node names from the language down to the leaf, e.g. ('Emirati Sign Language', 'Family')
 
 
 # ---------------------------------------------------------------- text helpers
@@ -261,6 +264,8 @@ class SignLibrary:
         self._active = self._load("active")          # id -> bool, only explicit choices
         self._auto = self._load("auto")              # id -> {take number: unix time} of auto-learned examples
         self._take_keys = set(self.store.list_blobs(_TAKES))
+        self._tcache = {}                              # take blob key -> decrypted + validated float32 (n,67,3), read-only (templates() only)
+        self._tcache_bytes = 0
         self._base = {}
         if self._manifest_path.exists():
             man = json.loads(self._manifest_path.read_text(encoding="utf-8"))
@@ -273,7 +278,10 @@ class SignLibrary:
                                        variant=e.get("variant", 1))
         self._entries = {}
         self._order = []
+        from .taxonomy import Taxonomy                 # lazy: taxonomy imports this module
+        self.taxonomy = Taxonomy(self.store, base_category=self._base_cat, sign_ids=self._all_ids)
         self._rebuild_all()
+        self.taxonomy.listeners.append(self._on_taxonomy)
 
     # ---- persistence helpers
     def _load(self, key):
@@ -289,6 +297,28 @@ class SignLibrary:
     def _audit(self, action, id_, actor, fields=()):
         self.store.audit(action, id_, actor, {"fields": sorted(fields)} if fields else {})
 
+    # ---- taxonomy glue
+    def _all_ids(self):
+        return list(self._base) + [i for i in self._recorded if i not in self._base]
+
+    def _base_cat(self, id_):
+        b = self._recorded.get(id_) or self._base.get(id_)
+        return None if b is None else self._overrides.get(id_, {}).get("category", b["category"])
+
+    def _apply_node(self, e):
+        try:
+            nid = self.taxonomy.node_of(e.id)
+        except LibraryError:
+            return
+        e.node_id, e.path = nid, self.taxonomy.path_of_node(nid)
+        e.category = e.path[-1]
+
+    def _on_taxonomy(self, changed):
+        for i in (self._entries if changed is None else changed):
+            e = self._entries.get(i)
+            if e is not None:
+                self._apply_node(e)
+
     # ---- entry construction
     def _n_takes(self, id_):
         extra = sum(1 for k in self._take_keys if k.startswith(id_ + "_t") and k[len(id_) + 2:].isdigit())
@@ -303,7 +333,7 @@ class SignLibrary:
         default = b["default_label"]
         label = ov.get("label", default)
         mc = self._class_by_norm.get(norm_text(default))
-        return SignEntry(
+        e = SignEntry(
             id=id_, label=label, default_label=default,
             notes=ov.get("notes", b.get("notes", "")),
             aliases=list(ov.get("aliases", b.get("aliases", []))),
@@ -313,6 +343,8 @@ class SignLibrary:
             edited=bool(ov) or (rec is None and f"{id_}_t0" in self._take_keys),
             hidden=bool(ov.get("hidden", False)), model_class=mc,
             auto=sum(1 for n in self._auto.get(id_, {}) if f"{id_}_t{n}" in self._take_keys))
+        self._apply_node(e)
+        return e
 
     def _refresh(self, id_):
         if id_ in self._base or id_ in self._recorded:
@@ -445,6 +477,16 @@ class SignLibrary:
         return self._cp(cands[0])
 
     # ---- animation
+    def _tc_drop(self, key):
+        """Forget the cached decrypted copy of one take (call whenever that blob is written or deleted)."""
+        a = self._tcache.pop(key, None)
+        if a is not None:
+            self._tcache_bytes -= a.nbytes
+
+    def _tc_clear(self):
+        self._tcache.clear()
+        self._tcache_bytes = 0
+
     def _raw(self, id_, take=0):
         key = f"{id_}_t{take}"
         if key in self._take_keys:
@@ -518,6 +560,8 @@ class SignLibrary:
             if f in ov and ov[f] == base:
                 del ov[f]
         self._set_override(id, ov, actor)
+        if category is not None:
+            self.taxonomy.set_sign_category(id, ov.get("category", b["category"]), actor)
         self._audit("library_update", id, actor, changed)
         self._refresh(id)
         return self.get(id)
@@ -527,6 +571,7 @@ class SignLibrary:
         self._set_override(id, {}, actor)
         if id in self._base and f"{id}_t0" in self._take_keys:
             self._del_take(id, 0, actor)
+        self.taxonomy.forget_sign(id, actor)
         self._audit("library_reset", id, actor)
         self._refresh(id)
 
@@ -550,7 +595,9 @@ class SignLibrary:
     # ---- takes
     def _put_take(self, id_, n, raw, fps, actor):
         key = f"{id_}_t{n}"
+        self._tc_drop(key)
         self.store.save_blob(_TAKES, key, _check_window(raw), actor=actor)
+        self._tc_drop(key)
         self._take_keys.add(key)
         if fps != OUT_FPS:
             self._fps[key] = float(fps)
@@ -559,7 +606,9 @@ class SignLibrary:
     def _del_take(self, id_, n, actor):
         key = f"{id_}_t{n}"
         if key in self._take_keys:
+            self._tc_drop(key)
             self.store.delete_blob(_TAKES, key, actor=actor)
+            self._tc_drop(key)
             self._take_keys.discard(key)
             if self._fps.pop(key, None) is not None:
                 self._save("fps", self._fps, actor)
@@ -665,6 +714,7 @@ class SignLibrary:
         self._put_take(id_, 0, raw_window, fps, actor)
         self._recorded[id_] = dict(default_label=label, notes=notes, aliases=aliases, category=category)
         self._save("recorded", self._recorded, actor)
+        self.taxonomy.set_sign_category(id_, category, actor)
         self._audit("library_add_recorded", id_, actor)
         self._entries[id_] = self._make(id_)
         self._order.insert(0, id_)
@@ -682,6 +732,7 @@ class SignLibrary:
             self._save("active", self._active, actor)
         if id in self._overrides:
             self._set_override(id, {}, actor)
+        self.taxonomy.forget_sign(id, actor)
         self._audit("library_delete_recorded", id, actor)
         self._refresh(id)
 
@@ -766,16 +817,38 @@ class SignLibrary:
 
     def templates(self):
         """Matcher input: [{id, label, frames: [raw (n,67,3), ...], fps: [..]}] for every active,
-        non-hidden sign, all takes (raw data, untouched; the matcher cuts the sign itself)."""
+        non-hidden sign, all takes (raw data, untouched; the matcher cuts the sign itself).
+        Decrypted store takes are cached (read-only arrays shared with the caller; see _tc_drop for the
+        invalidation points), so a refresh after one change only decrypts what changed."""
+        nums_of = {}                                   # id -> take numbers in the store (one pass, not one per sign)
+        for k in self._take_keys:
+            i, sep, n = k.rpartition("_t")
+            if sep and n.isdigit():
+                nums_of.setdefault(i, set()).add(int(n))
+        budget = int(TAKE_CACHE_MB * 2 ** 20)
         out = []
         for i in self._order:
             e = self._entries.get(i)
             if e is None or e.hidden or not self.is_active(i):
                 continue
+            nums = nums_of.get(i, set())
+            if i in self._base and (self._lm_dir / f"{i}.npy").exists():
+                nums = nums | {0}
             frames, fps = [], []
-            for n in self.take_numbers(i):
+            for n in sorted(nums):
+                key = f"{i}_t{n}"
                 try:
-                    raw, f = self._raw(i, n)
+                    if key in self._take_keys:
+                        a = self._tcache.get(key)
+                        if a is None:
+                            a = np.array(self.store.load_blob(_TAKES, key), np.float32)
+                            a.setflags(write=False)
+                            if self._tcache_bytes + a.nbytes <= budget:
+                                self._tcache[key] = a
+                                self._tcache_bytes += a.nbytes
+                        raw, f = a, self._fps.get(key, OUT_FPS)
+                    else:
+                        raw, f = self._raw(i, n)
                 except Exception:
                     continue
                 frames.append(np.asarray(raw, np.float32))
@@ -801,6 +874,255 @@ class SignLibrary:
 
     def display_name(self, model_class):
         return self.label_map().get(model_class, model_class)
+
+    # ---- packages support (additive; used by lingestra.packages)
+    def _pkg_blob(self, key) -> dict:
+        """Lazily loaded JSON dict blob of the 'library' namespace (kept in memory, saved by the caller)."""
+        cache = self.__dict__.setdefault("_pkg", {})
+        if key not in cache:
+            cache[key] = self._load(key)
+        return cache[key]
+
+    def uids_for(self, ids, actor="package-export") -> dict:
+        """Stable package ids {sign id: uid}. A dictionary sign is 'esl:<dictionary id>'; any other sign gets a
+        uuid4 hex minted ONCE and kept in blob 'library/uids' (all missing ones are minted in a single write)."""
+        uids = self._pkg_blob("uids")
+        out, minted = {}, False
+        for i in ids:
+            self._need(i)
+            if i in uids:
+                out[i] = uids[i]
+            elif i in self._base and i not in self._recorded:
+                out[i] = "esl:" + i
+            else:
+                u = secrets.token_hex(16)
+                uids[i] = out[i] = u
+                minted = True
+        if minted:
+            self._save("uids", uids, actor)
+        return out
+
+    def imported_map(self) -> dict:
+        """{package uid: local sign id} of signs created or merged by earlier imports (signs that still exist)."""
+        return {u: i for u, i in self._pkg_blob("imported").items() if isinstance(i, str) and i in self._entries}
+
+    def imported_hashes(self, id) -> set:
+        """sha256 of every package take ever imported into this sign (so a removed take is not re-added)."""
+        return set(self._pkg_blob("imported_takes").get(id, []))
+
+    def _check_path(self, path):
+        from .taxonomy import MAX_LEVELS, clean_name
+        if not isinstance(path, (list, tuple)) or not (1 <= len(path) <= 1 + MAX_LEVELS):
+            raise LibraryError("bad category path")
+        return tuple(clean_name(n) for n in path)
+
+    def _ensure_path(self, path, created):
+        """Find or create (in memory) the category node for a validated path (language first); a path that is
+        only a language means that language's 'Unsorted'. New node ids are appended to `created`."""
+        from .taxonomy import UNSORTED
+        tx = self.taxonomy
+        cur = tx.find_child(None, path[0])
+        if cur is None:
+            cur = tx._new_id()
+            tx._insert(cur, None, path[0], "language")
+            created.append(cur)
+        for name in (path[1:] or (UNSORTED,)):
+            nxt = tx.find_child(cur, name)
+            if nxt is None:
+                nxt = tx._new_id()
+                tx._insert(nxt, cur, name, "category")
+                created.append(nxt)
+            cur = nxt
+        return cur
+
+    def import_signs(self, items, *, activate="keep", extra_paths=(), actor="package-import", progress=None) -> dict:
+        """Add many signs / take sets in ONE batch (all validation happens before the first write).
+        items: {'op': 'new', 'uid', 'origin_uid'?, 'label', 'default_label'?, 'notes', 'aliases', 'path': (names, language
+                first), 'active': bool|None, 'takes': [take...]}   a new recorded sign (new id 'u_<hex>')
+               {'op': 'merge', 'id', 'uid'?, 'takes': [take...]}     extra takes for an existing sign (nothing else changes)
+        take: {'data': (frames,67,3) array or a callable returning one, 'fps', 'auto': bool, 'sha': sha256 hex}.
+        activate: 'keep' = new signs get their own flag, 'all' = every touched sign on, 'none' = new signs off.
+        extra_paths: further category paths to create (empty categories of a package).
+        Each store blob is written once (recorded/overrides/fps/active/auto/uids/imported/placement/taxonomy) plus one
+        audit record per sign and one summary record. A failure rolls back (best effort). Returns {'changed', 'created',
+        'merged', 'nodes_created', 'takes_added'}; the caller refreshes templates once afterwards."""
+        import copy
+        if activate not in ("keep", "all", "none"):
+            raise LibraryError("activate must be keep, all or none")
+        uid_re = re.compile(r"^(esl:[A-Za-z0-9_-]{1,32}|[0-9a-f]{32})$")
+        plan, taken = [], set(self._entries)
+        for it in items:
+            op = it.get("op")
+            takes = []
+            for t in it.get("takes", ()):
+                fps = float(t.get("fps", OUT_FPS))
+                if not (5.0 <= fps <= 120.0):
+                    raise LibraryError("unusable frame rate")
+                data = t["data"]
+                if not callable(data):
+                    data = _check_window(data)
+                takes.append(dict(data=data, fps=fps, auto=bool(t.get("auto")), sha=t.get("sha")))
+            if len(takes) > 40:
+                raise LibraryError("too many takes for one sign")
+            uid = it.get("uid")
+            if uid is not None and not (isinstance(uid, str) and uid_re.match(uid)):
+                raise LibraryError("bad package id")
+            if op == "merge":
+                self._need(it["id"])
+                plan.append(dict(op=op, id=it["id"], uid=uid, takes=takes))
+            elif op == "new":
+                if not takes:
+                    raise LibraryError("a sign needs at least one example")
+                label = _clean_text(it["label"], "label", MAX_LABEL)
+                default = _clean_text(it.get("default_label") or label, "label", MAX_LABEL)
+                id_ = "u_" + secrets.token_hex(6)
+                while id_ in taken:
+                    id_ = "u_" + secrets.token_hex(6)
+                taken.add(id_)
+                origin = it.get("origin_uid")
+                if origin is not None and not (isinstance(origin, str) and uid_re.match(origin)):
+                    raise LibraryError("bad package id")
+                plan.append(dict(op=op, id=id_, uid=uid, origin=origin, label=label, default=default, takes=takes,
+                                 notes=_clean_text(it.get("notes", ""), "notes", MAX_NOTES, multiline=True, allow_empty=True),
+                                 aliases=_clean_aliases(it.get("aliases", ())), path=self._check_path(it["path"]),
+                                 active=None if it.get("active") is None else bool(it["active"])))
+            else:
+                raise LibraryError("unknown import item")
+        extra = [self._check_path(p) for p in extra_paths]
+        tx = self.taxonomy
+        names = ("_recorded", "_overrides", "_fps", "_active", "_auto")
+        snap = {n: copy.deepcopy(getattr(self, n)) for n in names}
+        snap_pkg = {k: copy.deepcopy(self._pkg_blob(k)) for k in ("uids", "imported", "imported_takes")}
+        snap_tax = (copy.deepcopy(tx._nodes), dict(tx._placement), tx._have_tax, tx._have_place)
+        snap_keys = set(self._take_keys)
+        written, saved, did = [], set(), []
+        created_nodes, new_ids, merged_ids, active_ids, n_takes = [], [], [], set(), 0
+        try:
+            for p in extra:
+                self._ensure_path(p, created_nodes)
+            uids, imported, seen = self._pkg_blob("uids"), self._pkg_blob("imported"), self._pkg_blob("imported_takes")
+            for k, it in enumerate(plan):
+                id_ = it["id"]
+                if it["op"] == "new":
+                    nid = self._ensure_path(it["path"], created_nodes)
+                    rec = dict(default_label=it["default"], notes=it["notes"], aliases=it["aliases"],
+                               category=it["path"][-1])
+                    if it["origin"]:
+                        rec["origin_uid"] = it["origin"]
+                    self._recorded[id_] = rec
+                    tx._placement[id_] = nid
+                    if it["label"] != it["default"]:
+                        self._overrides[id_] = dict(label=it["label"])
+                        saved.add("overrides")
+                    if it["active"] is not None:
+                        self._active[id_] = it["active"]
+                        saved.add("active")
+                    new_ids.append(id_)
+                    start = 0
+                else:
+                    nums = [int(x[len(id_) + 2:]) for x in self._take_keys
+                            if x.startswith(id_ + "_t") and x[len(id_) + 2:].isdigit()]
+                    start = max(nums + [0]) + 1
+                added = 0
+                for j, t in enumerate(it["takes"]):
+                    data = t["data"]() if callable(t["data"]) else t["data"]
+                    key = f"{id_}_t{start + j}"
+                    self._tc_drop(key)
+                    self.store.save_blob(_TAKES, key, _check_window(data), actor=actor)
+                    self._tc_drop(key)
+                    written.append(key)
+                    self._take_keys.add(key)
+                    added += 1
+                    if t["fps"] != OUT_FPS:
+                        self._fps[key] = t["fps"]
+                        saved.add("fps")
+                    if t["auto"]:
+                        self._auto.setdefault(id_, {})[str(start + j)] = float(time.time())
+                        saved.add("auto")
+                    if t["sha"]:
+                        seen.setdefault(id_, []).append(t["sha"])
+                        saved.add("imported_takes")
+                if it["op"] == "merge" and added:
+                    merged_ids.append(id_)
+                if it["uid"]:
+                    imported[it["uid"]] = id_
+                    saved.add("imported")
+                if it["op"] == "new" and it["uid"]:
+                    uids[id_] = it["uid"]
+                    saved.add("uids")
+                n_takes += added
+                if it["op"] == "new" or added:
+                    self.store.audit("library_import_sign", id_, actor, {"op": it["op"], "takes": added})
+                if progress:
+                    progress(k + 1, len(plan))
+            if activate == "all":
+                for i in dict.fromkeys(it["id"] for it in plan):
+                    e = self._entries.get(i)
+                    if (e is None or not e.hidden) and self._active.get(i) is not True:
+                        self._active[i] = True
+                        active_ids.add(i)
+                        saved.add("active")
+            elif activate == "none" and new_ids:
+                for i in new_ids:
+                    self._active[i] = False
+                saved.add("active")
+            if new_ids:
+                saved.add("recorded")
+            for key, obj in (("recorded", self._recorded), ("overrides", self._overrides), ("fps", self._fps),
+                             ("active", self._active), ("auto", self._auto), ("uids", uids),
+                             ("imported", imported), ("imported_takes", seen)):
+                if key in saved:
+                    self._save(key, obj, actor)
+                    did.append(key)
+            if created_nodes:
+                tx._save_tax(actor)
+                did.append("_tax")
+            if new_ids:
+                tx._save_place(actor)
+                did.append("_place")
+            self.store.audit("library_import", "batch", actor,
+                             {"new": len(new_ids), "merged": len(merged_ids), "takes": n_takes})
+        except BaseException:
+            self._tc_clear()
+            for key in written:
+                try:
+                    self.store.delete_blob(_TAKES, key, actor=actor)
+                except Exception:
+                    pass
+            for n in names:
+                setattr(self, n, snap[n])
+            for k, v in snap_pkg.items():
+                self._pkg_blob(k).clear()
+                self._pkg_blob(k).update(v)
+            tx._nodes, tx._placement, tx._have_tax, tx._have_place = snap_tax[0], snap_tax[1], snap_tax[2], snap_tax[3]
+            tx._dirty()
+            self._take_keys = snap_keys
+            self._tc_clear()
+            mem = {"recorded": self._recorded, "overrides": self._overrides, "fps": self._fps,
+                   "active": self._active, "auto": self._auto}
+            for key in did:
+                try:
+                    if key == "_tax":
+                        tx._save_tax(actor)
+                    elif key == "_place":
+                        tx._save_place(actor)
+                    else:
+                        self._save(key, mem[key] if key in mem else self._pkg_blob(key), actor)
+                except Exception:
+                    pass
+            raise
+        for i in new_ids:
+            self._entries[i] = self._make(i)
+        self._order = new_ids[::-1] + [i for i in self._order if i not in new_ids]
+        for i in merged_ids:
+            if i not in new_ids:
+                self._refresh(i)
+        self._index = None
+        if created_nodes:
+            tx._notify(set())
+        changed = list(dict.fromkeys(new_ids + merged_ids + sorted(active_ids)))
+        return dict(changed=changed, created=list(new_ids), merged=list(merged_ids),
+                    nodes_created=len(created_nodes), takes_added=n_takes)
 
     # ---- export for training
     def export_user_signs(self, directory) -> int:

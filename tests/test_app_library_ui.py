@@ -158,7 +158,10 @@ def teach(win, mode_btn=None, name=""):
     return w, st
 
 
-def test_teach_new_sign_end_to_end(win):
+def test_teach_new_sign_end_to_end(win, monkeypatch):
+    from lingestra.app import category_picker as cp       # CHANGED: Keep now asks for the category (modal) -> answer it here
+    asked = []
+    monkeypatch.setattr(cp, "pick_category", lambda *a, **k: (asked.append(1), cp.default_node(win.library.taxonomy))[1])
     n0 = len(win.library.entries())
     w, st = teach(win, name="Zebra test")
     c = clip()

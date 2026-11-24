@@ -65,6 +65,8 @@ class Event:
     learn: Any = None
     # True on the 'sign' event that ANSWERS an open question (tap or fingers): it takes the question's place.
     answered: bool = False
+    # 'sign' events from the personal matcher: id of the sign (variant) that matched; `label` is the shared word.
+    variant_id: str | None = None
     # 'sentence' events: the 'sign' events of the words that really are in the message (after undo / clear / skip / picks);
     # used for the optional "how sure I was" footer (lingestra.output.message). Empty = unknown.
     word_events: list = field(default_factory=list)
@@ -148,7 +150,7 @@ class Recognizer:
         self.label_map = {}                  # raw model class -> display label (model path only)
         self.suspended = False
         self.learning = True                 # confirm() may hand back the movement as a new example
-        self._label_ids = {}                 # label -> id of the first template with that label
+        self._label_ids = {}                 # label -> id of the first template with that label (fallback; variants: matcher.class_ids)
         self._learned_t = {}                 # label -> stream time of the last accepted learn hint
         self.finger_cal = None               # the signer's own taught finger poses (set_finger_cal)
         self.finger_answers = True           # False: questions are answered by tap / keys only, never by fingers
@@ -547,7 +549,7 @@ class Recognizer:
     def _emit(self, sg, tail, base, t):
         """One decoded segment -> events (sign / clarify / unknown). `tail` = frames the segment indexes."""
         if sg.kind == 'sign':
-            return [self._sign(sg.label, sg.confidence, 'personal', t)]
+            return [self._sign(sg.label, sg.confidence, 'personal', t, sg.variant_id)]
         if self.model_enabled:               # optional secondary path: only for stretches the personal matcher could not decide
             piece = tail[sg.start:sg.end + 1]
             if len(piece) >= self.MIN_PIECE_FRAMES:
@@ -658,8 +660,8 @@ class Recognizer:
         self.scale_used = 'personal'
         return res
 
-    def _sign(self, label, conf, source, t):
-        ev = Event('sign', label, float(conf), 0.0, [], t, source=source)
+    def _sign(self, label, conf, source, t, variant_id=None):
+        ev = Event('sign', label, float(conf), 0.0, [], t, source=source, variant_id=variant_id)
         self.words.append(Word(label, ev))
         self.sentence_flushed = False
         return ev
@@ -671,7 +673,7 @@ class Recognizer:
             if ev is not None:
                 return ev
         if res is not None and res.kind == 'sign':
-            return [self._sign(res.label, res.confidence, 'personal', t)]
+            return [self._sign(res.label, res.confidence, 'personal', t, res.variant_id)]
         # optional secondary path: the Keras dictionary model, never over a confident personal match
         if self.model_enabled:
             ev = self._model_decision(piece, t, res, raw_piece)
@@ -706,14 +708,14 @@ class Recognizer:
                 rw = whole.distance / max(whole.threshold, 1e-6)
                 rp = np.mean([r.distance / max(r.threshold, 1e-6) for _, r in signs])
                 if rp < 0.7 * rw:
-                    return [self._sign(r.label, r.confidence, 'personal', t) for _, r in signs]
+                    return [self._sign(r.label, r.confidence, 'personal', t, r.variant_id) for _, r in signs]
             return None
         if not signs:
             return None
         events = []
         for sub, r in parts:
             if r.kind == 'sign':
-                events.append(self._sign(r.label, r.confidence, 'personal', t))
+                events.append(self._sign(r.label, r.confidence, 'personal', t, r.variant_id))
             else:
                 events += self._unknown(sub, t, 0.0, r)
         return events
@@ -813,8 +815,9 @@ class Recognizer:
         self.words = words
         self.sentence_flushed = not words
 
-    def confirm(self, label: str) -> list:
-        """The signer picked a candidate (display label or raw model class)."""
+    def confirm(self, label: str, variant_id: str | None = None) -> list:
+        """The signer picked a candidate (display label or raw model class). `variant_id` (optional) names the
+        sign (variant) of that word to learn into; default: the variant that matches the segment best."""
         src = (self.pending or {}).get('source')
         if src != 'personal':
             raw = label
@@ -823,7 +826,7 @@ class Recognizer:
                 raw = inv[0] if inv else label
             label = self.label_map.get(raw, raw)
         hole = (self.pending or {}).get('hole')
-        learn = self._learn_hint(label, self.pending) if src == 'personal' else None
+        learn = self._learn_hint(label, self.pending, variant_id) if src == 'personal' else None
         self.pending = None
         self.picker.reset(); self.finger = (0, 0.0)
         ev = Event('sign', label, 1.0, 0.0, [], self.last_t, source=src or 'model', learn=learn, answered=True)
@@ -835,7 +838,7 @@ class Recognizer:
         self.sentence_flushed = False
         return [ev]
 
-    def _learn_hint(self, label, pending):
+    def _learn_hint(self, label, pending, variant_id=None):
         """Learn from a correction: the confirmed segment may become another example of `label`.
         None = nothing to learn (learning off, no window, label not switched on). Otherwise a dict with
         ok=False + reason when the quality gate refuses (too short / hands missing / movement too
@@ -843,11 +846,11 @@ class Recognizer:
         win = (pending or {}).get('window')
         if not self.learning or win is None or not len(win):
             return None
-        sign_id = self._label_ids.get(label)
-        if label not in self.matcher.labels or sign_id is None:     # not switched on: teaches nothing
+        classes = self.matcher.classes_of(label)
+        if not classes:                                              # not switched on: teaches nothing
             return None
         fps = float((pending or {}).get('fps') or self._fps())
-        out = dict(ok=False, reason="", label=label, sign_id=sign_id, window=None, fps=fps)
+        out = dict(ok=False, reason="", label=label, sign_id=None, window=None, fps=fps)
         hands = float((~np.isnan(win[:, F.N_POSE:, 0])).any(axis=1).mean())
         if len(win) < self.LEARN_MIN_S * fps:
             out['reason'] = "too short"
@@ -855,8 +858,15 @@ class Recognizer:
         if hands < self.LEARN_MIN_HANDS:
             out['reason'] = "hands not visible"
             return out
-        li = self.matcher.labels.index(label)
-        d = float(self.matcher.distances(win, fps, trim=False)[0][li])
+        dists = self.matcher.distances(win, fps, trim=False)[0]
+        li = next((k for k in classes if self.matcher.variant_id(k) == str(variant_id)), None) if variant_id else None
+        if li is None:                                               # the variant that matches this movement best
+            li = min(classes, key=lambda k: float(dists[k]) / max(float(self.matcher.thr[k]), 1e-9))
+        sign_id = self.matcher.variant_id(li) or self._label_ids.get(label)
+        if sign_id is None:
+            return None
+        out['sign_id'] = sign_id
+        d = float(dists[li])
         if not np.isfinite(d) or d > self.LEARN_MAX_RATIO * float(self.matcher.thr[li]):
             out['reason'] = "movement too different"
             return out

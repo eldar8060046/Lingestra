@@ -13,10 +13,14 @@ from pathlib import Path
 from PySide6.QtCore import QEvent, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QComboBox, QDialog, QFileDialog, QHBoxLayout,
-                               QFrame, QBoxLayout, QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit,
-                               QPushButton, QScrollArea, QSplitter, QSplitterHandle, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget)
+                               QFrame, QBoxLayout, QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem, QMenu, QMessageBox,
+                               QPlainTextEdit, QPushButton, QScrollArea, QSplitter, QSplitterHandle, QStyle, QStyledItemDelegate,
+                               QVBoxLayout, QWidget)
 
 from ..library import LibraryError, norm_text
+from ..taxonomy import LANG_ESL
+from . import category_picker as cp
+from . import package_dialogs as pd
 from . import theme
 from .recordings_panel import RecordingsPanel
 from .widgets import (Collapsible, Switch, TickBox, auto_direction, btn, card, frame_pixmap, heading, hint, plain_label)
@@ -94,7 +98,22 @@ class SignDelegate(QStyledItemDelegate):
                 y += 20
         f2 = QFont(option.font); f2.setPixelSize(16); f2.setBold(True); p.setFont(f2)
         fm2 = QFontMetrics(f2)
-        txt = fm2.elidedText(str(index.data(Qt.DisplayRole) or ""), Qt.ElideRight, r.width() - 10)
+        full = str(index.data(Qt.DisplayRole) or "")
+        suffix = str(flags.get("suffix") or "")
+        if suffix and full.endswith(suffix):              # 'Brown' + a small, muted '(variant 2 of 3)'
+            f3 = QFont(option.font); f3.setPixelSize(11); fm3 = QFontMetrics(f3)
+            sw = min(fm3.horizontalAdvance(" " + suffix), (r.width() - 10) * 6 // 10)
+            word = fm2.elidedText(full[:-len(suffix)].rstrip(), Qt.ElideRight, r.width() - 10 - sw)
+            x0 = r.x() + 5 + max((r.width() - 10 - fm2.horizontalAdvance(word) - sw) // 2, 0)
+            row = QRect(x0, tr.bottom() + 5, r.width() - 10, 26)
+            p.setPen(QColor(theme.TEXT)); p.drawText(row, Qt.AlignLeft | Qt.AlignVCenter | Qt.TextSingleLine, word)
+            p.setFont(f3); p.setPen(QColor(theme.MUTED))
+            row.setLeft(x0 + fm2.horizontalAdvance(word))
+            p.drawText(row, Qt.AlignLeft | Qt.AlignVCenter | Qt.TextSingleLine,
+                       fm3.elidedText(" " + suffix, Qt.ElideRight, sw))
+            p.restore()
+            return
+        txt = fm2.elidedText(full, Qt.ElideRight, r.width() - 10)
         p.setPen(QColor(theme.TEXT))
         p.drawText(QRect(r.x() + 5, tr.bottom() + 5, r.width() - 10, 26), Qt.AlignHCenter | Qt.AlignVCenter | Qt.TextSingleLine, txt)
         p.restore()
@@ -234,6 +253,16 @@ class AdaptiveRow(QWidget):
         super().resizeEvent(e)
 
 
+class SignList(QListWidget):
+    """The signs list. Selected signs can be dragged onto a node of the category tree (drag payload = sign ids)."""
+
+    def mimeTypes(self):
+        return [cp.SIGN_MIME]
+
+    def mimeData(self, items):
+        return cp.sign_mime([it.data(ROLE_ID) for it in items])
+
+
 class LibraryTab(QWidget):
     play_entry = Signal(str)             # sign id -> main view plays its animation
     play_phrase = Signal(list, list)     # (sign ids, words not found)
@@ -259,7 +288,17 @@ class LibraryTab(QWidget):
         self._undo = None                # {ids: previous states} of the last bulk switch-off
         self._settings_io = None         # (get, set) installed by bind_settings; default: the window / the store
         self._mem_settings = {}
-        self.category = None             # category chosen in the filter (None = all)
+        self.category = None             # name of the category node chosen in the tree (None = all / a language)
+        self.node = None                 # taxonomy node chosen in the tree (None = 'All signs')
+        self.tax = getattr(library, "taxonomy", None)
+        self._tree_busy = False
+        self.ask_name = lambda title, label, text="": cp.ask_name(self, title, label, text)       # tests replace these hooks
+        self.show_error = lambda text: cp.show_error(self, text)
+        self.pick_category = lambda title, text, default=None: cp.pick_category(self, self.lib, title, text, default)
+        self.make_export_dialog = lambda: pd.ExportDialog(self, self.lib, self.selected_ids(), self.node)   # tests replace these
+        self.make_import_dialog = lambda: pd.ImportDialog(self, self.lib)
+        self.run_dialog = lambda dlg: dlg.exec() == QDialog.Accepted
+        self.inform = lambda title, text: QMessageBox.information(self, title, text)
         self._debounce = QTimer(self); self._debounce.setSingleShot(True); self._debounce.setInterval(160)
         self._debounce.timeout.connect(self.refresh)
         self._vis = QTimer(self); self._vis.setSingleShot(True); self._vis.setInterval(30)
@@ -267,7 +306,11 @@ class LibraryTab(QWidget):
         self._fill = QTimer(self); self._fill.setInterval(8); self._fill.timeout.connect(self._fill_some)
         self._undo_timer = QTimer(self); self._undo_timer.setSingleShot(True)
         self._undo_timer.timeout.connect(self._hide_undo)
+        self._tree_timer = QTimer(self); self._tree_timer.setSingleShot(True); self._tree_timer.setInterval(0)
+        self._tree_timer.timeout.connect(self.reload)
         self._build()
+        if self.tax is not None:
+            self.tax.listeners.append(self._tax_changed)       # a category was changed elsewhere (a picker, an import)
         self.split.ratio = self._load_ratio()
         self._pick_default_chip()
         self.refresh()
@@ -313,15 +356,32 @@ class LibraryTab(QWidget):
         fl.addStretch(1)
         v.addLayout(fl)
 
+        # the category tree on the left, everything about the signs on the right
+        main = QHBoxLayout(); main.setSpacing(10)
+        main.addWidget(self._build_tree_panel())
+        right = QWidget(); right.setObjectName("signs_col"); rv = QVBoxLayout(right)
+        rv.setContentsMargins(0, 0, 0, 0); rv.setSpacing(8)
+        main.addWidget(right, 1)
+        v.addLayout(main, 1)
+        v = rv
+
         cr = QHBoxLayout(); cr.setSpacing(8)
-        cr.addWidget(plain_label("Category", style=f"{MUTED}font-weight:bold;"))
-        self.cat_combo = QComboBox(); self.cat_combo.setMinimumHeight(36); self.cat_combo.setMinimumWidth(180)
-        self.cat_combo.setToolTip("Show only the signs of one category")
+        # (the old category drop-down is kept in sync with the tree but hidden: the tree replaced it)
+        self.cat_combo = QComboBox(self.body); self.cat_combo.hide()
         self.cat_combo.currentIndexChanged.connect(self._category_changed)
-        cr.addWidget(self.cat_combo, 1)
-        self.count = plain_label("", style=MUTED); cr.addWidget(self.count)
+        self.count = plain_label("", style=MUTED); cr.addWidget(self.count, 1)
+        self.b_move_sel = btn("Move selected to...", "", 34, tip="Move the selected signs to a category (hold Ctrl or Shift to select several)")
+        self.b_move_sel.clicked.connect(self.move_selected_dialog)
+        self.b_new_sign = btn("Record a new sign", "", 34, tip="Record a new sign and choose its category")
+        self.b_new_sign.clicked.connect(self.record_new)
+        self.b_pkg_export = btn("Export...", "", 34, tip="Save signs (with their examples) in a file to share or keep")
+        self.b_pkg_import = btn("Import...", "", 34, tip="Add signs from a file someone gave you")
+        self.b_pkg_export.clicked.connect(self.open_export); self.b_pkg_import.clicked.connect(self.open_import)
+        cr.addWidget(self.b_move_sel); cr.addWidget(self.b_new_sign)
+        cr.addWidget(self.b_pkg_export); cr.addWidget(self.b_pkg_import)
         v.addLayout(cr)
         self._fill_categories()
+        self._fill_tree()
         v.addWidget(self._build_bulk())
 
         pr = QHBoxLayout()
@@ -337,12 +397,15 @@ class LibraryTab(QWidget):
         self.empty.setAlignment(Qt.AlignCenter); self.empty.hide()
         self.b_first = btn("Teach my first sign", "primary", 56, size_px=18)
         self.b_first.clicked.connect(self.teach_first); self.b_first.hide()
-        self.list = QListWidget()
+        self.list = SignList()
         self.list.setViewMode(QListView.IconMode); self.list.setResizeMode(QListView.Adjust)
         self.list.setMovement(QListView.Static); self.list.setUniformItemSizes(True)
         self.list.setGridSize(CELL); self.list.setSpacing(0); self.list.setWrapping(True)
         self.list.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
-        self.list.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.list.setSelectionMode(QAbstractItemView.ExtendedSelection)      # several signs: move / drag them together
+        self.list.setDragEnabled(True); self.list.setDragDropMode(QAbstractItemView.DragOnly)
+        self.list.setDefaultDropAction(Qt.MoveAction)
+        self.list.itemSelectionChanged.connect(self._update_selection_buttons)
         self.list.setItemDelegate(SignDelegate(self.list)); self.list.setMinimumHeight(2 * CELL.height() + 4)
         self.list.itemClicked.connect(lambda it: self.play_entry.emit(it.data(ROLE_ID)))
         self.list.itemDoubleClicked.connect(lambda it: self.play_entry.emit(it.data(ROLE_ID)))
@@ -361,6 +424,274 @@ class LibraryTab(QWidget):
         split.setStretchFactor(0, 1); split.setStretchFactor(1, 1)
         split.drag_done.connect(self._save_ratio); split.reset_done.connect(self._save_ratio)
         v.addWidget(split, 1)
+
+    # ------------------------------------------------------------------ category tree
+    def _build_tree_panel(self):
+        panel = QWidget(); panel.setObjectName("tree_panel"); self.tree_panel = panel
+        panel.setMinimumWidth(210); panel.setMaximumWidth(300)
+        tv = QVBoxLayout(panel); tv.setContentsMargins(0, 0, 0, 0); tv.setSpacing(6)
+        tv.addWidget(plain_label("Categories", style=f"{MUTED}font-weight:bold;"))
+        self.tree = None
+        if self.tax is None:                                  # (a library without a taxonomy: no tree)
+            panel.hide(); return panel
+        self.tree = cp.CategoryTree(self.tax, all_item="All signs", drag=True)
+        self.tree.setMinimumHeight(2 * CELL.height() + 4)
+        self.tree.setToolTip("Drag a category onto another one to move it, or signs onto a category to put them there")
+        self.tree.currentItemChanged.connect(self._tree_current)
+        self.tree.node_dropped.connect(self.on_node_dropped)
+        self.tree.signs_dropped.connect(self.on_signs_dropped)
+        self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._tree_context)
+        tv.addWidget(self.tree, 1)
+        self.tbtns = {}
+        grid = QVBoxLayout(); grid.setSpacing(4)
+        rows = ((("new", "New category"), ("sub", "New sub-category")), (("rename", "Rename"), ("delete", "Delete")),
+                (("up", "Move up"), ("down", "Move down")))
+        actions = dict(new=self.new_category, sub=self.new_subcategory, rename=self.rename_node, delete=self.delete_node,
+                       up=lambda: self.move_node_step(-1), down=lambda: self.move_node_step(1))
+        for pair in rows:
+            r = QHBoxLayout(); r.setSpacing(4)
+            for key, text in pair:
+                b = btn(text, "danger" if key == "delete" else "", 32); b.setStyleSheet("padding:2px 6px;font-size:13px;")
+                b.clicked.connect(lambda _=False, f=actions[key]: f())
+                self.tbtns[key] = b; r.addWidget(b)
+            grid.addLayout(r)
+        tv.addLayout(grid)
+        self.tree_hint = hint("", 12); tv.addWidget(self.tree_hint)
+        return panel
+
+    def tree_editable(self):
+        """The tree can be changed only when signs can be saved at all (persistent store, not read-only)."""
+        return bool(self.editable and self.tax is not None and getattr(self.lib, "persistent", True))
+
+    def _tax_changed(self, _changed=None):
+        try:
+            self._tree_timer.start()                           # one refresh, after the current change is finished
+        except RuntimeError:                                   # this tab was deleted
+            if self._tax_changed in self.tax.listeners:
+                self.tax.listeners.remove(self._tax_changed)
+
+    def _fill_tree(self):
+        """Rebuild the tree with the sign counts (signs that are not hidden), keep the chosen node."""
+        if self.tax is None:
+            return
+        entries = self.lib.entries()
+        counts = cp.counts_by_node(self.tax, entries); counts[cp.ALL_NODE] = len(entries)
+        if self.node is not None and not cp.has_node(self.tax, self.node):
+            self.node = None
+        self._tree_busy = True
+        try:
+            self.tree.fill(counts)
+            self.tree.select_node(self.node if self.node is not None else cp.ALL_NODE)
+        finally:
+            self._tree_busy = False
+        self._sync_category()
+        self._update_tree_buttons()
+
+    def _sync_category(self):
+        """`category` (a name, for the bulk buttons) follows the chosen node; the hidden combo follows it too."""
+        n = self.tax.node(self.node) if self.node is not None else None
+        self.category = n["name"] if n is not None and n["kind"] == "category" else None
+        self.cat_combo.blockSignals(True)
+        self.cat_combo.setCurrentIndex(max(self.cat_combo.findData(self.category), 0) if self.category else 0)
+        self.cat_combo.blockSignals(False)
+
+    def _tree_current(self, it, _prev=None):
+        if self._tree_busy:
+            return
+        nid = self.tree.node_of_item(it)
+        self.node = nid or None
+        self._sync_category()
+        self._update_tree_buttons()
+        self.refresh()
+
+    def node_ids(self):
+        """Ids of the chosen node and everything below it (None = no filter)."""
+        return None if self.node is None else set(cp.subtree(self.tax, self.node))
+
+    def select_node(self, nid):
+        """Choose a node in the tree (None = All signs)."""
+        return self.tree.select_node(nid if nid is not None else cp.ALL_NODE)
+
+    def selected_category_node(self):
+        """The chosen node when it is a category (a default place for a new sign), else None."""
+        if self.tax is None or self.node is None or not cp.has_node(self.tax, self.node):
+            return None
+        return self.node if self.tax.node(self.node)["kind"] == "category" else None
+
+    def _update_tree_buttons(self):
+        if self.tax is None:
+            return
+        can, n = self.tree_editable(), self.node
+        node = self.tax.node(n) if n is not None else None
+        b = self.tbtns
+        b["new"].setEnabled(can); b["sub"].setEnabled(can and node is not None)
+        b["rename"].setEnabled(can and node is not None)
+        b["delete"].setEnabled(can and node is not None and n != LANG_ESL)
+        pos = sib = None
+        if node is not None:
+            sib = self.tax.children(node["parent"]); pos = sib.index(n)
+        b["up"].setEnabled(can and pos is not None and pos > 0)
+        b["down"].setEnabled(can and pos is not None and pos < len(sib) - 1)
+        self.tree_hint.setText("" if can else "The categories can only be looked at: the safe storage is not available.")
+        self.tree_hint.setVisible(not can)
+        self._update_selection_buttons()
+
+    def _update_selection_buttons(self):
+        self._update_pkg_buttons()
+        if not hasattr(self, "list") or not hasattr(self, "b_new_sign"):
+            return
+        self.b_move_sel.setEnabled(self.tree_editable() and bool(self.list.selectedItems()))
+        self.b_new_sign.setEnabled(self.editable)
+
+    def can_import(self):
+        """Signs can be imported only when they can be saved (editable and a persistent store)."""
+        return bool(self.editable and getattr(self.lib, "persistent", True))
+
+    def _update_pkg_buttons(self):
+        if not hasattr(self, "b_pkg_import"):
+            return
+        self.b_pkg_import.setEnabled(self.can_import())
+        try:
+            has = bool(self.lib.entries())
+        except Exception:
+            has = False
+        self.b_pkg_export.setEnabled(has)
+
+    def _tree_do(self, fn):
+        """Run a taxonomy change; a LibraryError is shown in a message box, never raised. Returns fn()'s result or None."""
+        if not self.tree_editable():
+            return None
+        try:
+            out = fn()
+        except LibraryError as ex:
+            self.show_error(str(ex)); return None
+        except Exception as ex:
+            self.show_error(f"Could not save: {ex}"); return None
+        self.reload()
+        return True if out is None else out
+
+    def _parent_for_new(self, sub):
+        """Where a new category goes: below the chosen node ('sub') or beside it; a language / All: top level."""
+        n = self.node
+        if n is None:
+            return LANG_ESL if cp.has_node(self.tax, LANG_ESL) else None
+        node = self.tax.node(n)
+        return n if sub or node["kind"] == "language" else node["parent"]
+
+    def _new(self, sub):
+        if not self.tree_editable():
+            return None
+        parent = self._parent_for_new(sub)
+        if parent is None:
+            return None
+        where = self.tax.node(parent)["name"]
+        name = self.ask_name("New sub-category" if sub else "New category", f"Name of the new category in '{where}':", "")
+        if name is None:
+            return None
+        nid = self._tree_do(lambda: self.tax.add_node(parent, name))
+        if isinstance(nid, str):
+            self.select_node(nid)
+        return nid
+
+    def new_category(self):
+        return self._new(False)
+
+    def new_subcategory(self):
+        return self._new(True)
+
+    def rename_node(self):
+        n = self.node
+        if n is None or not self.tree_editable():
+            return False
+        name = self.ask_name("Rename", "New name:", self.tax.node(n)["name"])
+        if name is None:
+            return False
+        return bool(self._tree_do(lambda: self.tax.rename_node(n, name)))
+
+    def delete_text(self, nid):
+        """The confirmation text of a delete: it says where the signs go (the parent)."""
+        node = self.tax.node(nid)
+        parent = self.tax.node(node["parent"]) if node["parent"] is not None else None
+        dest = "Unsorted" if parent is None or parent["kind"] == "language" else parent["name"]
+        n = len(self.tax.signs_in(nid)); k = len(self.tax.children(nid))
+        text = f"Delete the category '{node['name']}'?\n\nIts {n:,} sign{'s' if n != 1 else ''} move to '{dest}'"
+        if k:
+            text += f", and its {k} sub-categor{'ies' if k != 1 else 'y'} move up with them"
+        return text + ". No sign is deleted."
+
+    def delete_node(self):
+        n = self.node
+        if n is None or n == LANG_ESL or not self.tree_editable():
+            return False
+        if not self.confirm("Delete category", self.delete_text(n)):
+            return False
+        ok = self._tree_do(lambda: self.tax.delete_node(n))
+        return bool(ok)
+
+    def move_node_step(self, step):
+        """Move the chosen node one place up (-1) or down (+1) among its siblings."""
+        n = self.node
+        if n is None or not self.tree_editable():
+            return False
+        parent = self.tax.node(n)["parent"]
+        sib = self.tax.children(parent); i = sib.index(n); j = i + step
+        if not 0 <= j < len(sib):
+            return False
+        sib[i], sib[j] = sib[j], sib[i]
+        return bool(self._tree_do(lambda: self.tax.reorder(parent, sib)))
+
+    def on_node_dropped(self, node, parent, index):
+        """A category was dropped in the tree (re-parent / reorder). Called by the tree's drop handler."""
+        return bool(self._tree_do(lambda: self.tax.move_node(node, parent, index)))
+
+    def on_signs_dropped(self, ids, nid):
+        """Signs were dropped onto a node: move them all with ONE taxonomy call."""
+        return self.move_signs_to(ids, nid)
+
+    def move_signs_to(self, ids, nid):
+        ids = [i for i in dict.fromkeys(ids)]
+        if not ids or not self.tree_editable():
+            return False
+        if not nid or self.tax.node(nid)["kind"] != "category":
+            if self.tree_editable():
+                self.show_error("Drop the signs on a category (not on 'All signs' or on a language).")
+            return False
+        ok = self._tree_do(lambda: self.tax.move_signs(ids, nid))
+        if ok:
+            self.message.emit(f"Moved {len(ids):,} sign{'s' if len(ids) != 1 else ''} to '{self.tax.node(nid)['name']}'.")
+        return bool(ok)
+
+    def selected_ids(self):
+        return [it.data(ROLE_ID) for it in self.list.selectedItems()]
+
+    def move_selected_dialog(self):
+        """'Move selected to...': choose a category, then move all selected signs at once."""
+        ids = self.selected_ids()
+        if not ids or not self.tree_editable():
+            return False
+        nid = self.pick_category("Move to...", f"Choose the category for the {len(ids):,} selected sign{'s' if len(ids) != 1 else ''}.")
+        return False if nid is None else self.move_signs_to(ids, nid)
+
+    def record_new(self):
+        """'Record a new sign' (the main window asks for the word and the category when it is kept)."""
+        if self.editable:
+            self.record_requested.emit("new", "")
+
+    def tree_menu(self, nid=None):
+        """The right-click menu of the tree (same actions as the buttons; disabled when read-only)."""
+        m = QMenu(self)
+        for key, text in (("new", "New category"), ("sub", "New sub-category"), ("rename", "Rename"), ("delete", "Delete"),
+                          ("up", "Move up"), ("down", "Move down")):
+            a = m.addAction(text); a.setEnabled(self.tbtns[key].isEnabled())
+            a.triggered.connect(lambda _=False, k=key: self.tbtns[k].click())
+        return m
+
+    def _tree_context(self, pos):
+        it = self.tree.itemAt(pos)
+        if it is not None:
+            self.tree.setCurrentItem(it)
+        self.tree_menu().exec(self.tree.viewport().mapToGlobal(pos))
 
     PANEL_MIN = 130          # the Save / Cancel row plus a sliver of the form
 
@@ -437,20 +768,41 @@ class LibraryTab(QWidget):
         for c in cats:
             self.cat_combo.addItem(c, c)
         i = self.cat_combo.findData(keep) if keep else 0
-        self.cat_combo.setCurrentIndex(max(i, 0)); self.category = self.cat_combo.currentData()
+        self.cat_combo.setCurrentIndex(max(i, 0))
         self.cat_combo.blockSignals(False)
 
+    def _node_named(self, name):
+        """The category node called `name`: a top-level one of the Emirati language first, else the first anywhere."""
+        if self.tax is None or not name:
+            return None
+        nid = self.tax.find_child(LANG_ESL, name)
+        if nid is not None:
+            return nid
+        k = norm_text(name)
+        for top in self.tax.children(None):
+            for n in cp.subtree(self.tax, top):
+                if self.tax.node(n)["kind"] == "category" and norm_text(self.tax.node(n)["name"]) == k:
+                    return n
+        return None
+
     def set_category(self, name):
-        """Choose a category in the filter (None = all categories)."""
-        i = self.cat_combo.findData(name) if name else 0
-        if i >= 0:
-            self.cat_combo.setCurrentIndex(i)
+        """Choose a category by name in the tree (None = all signs)."""
+        if self.tax is None:
+            return
+        self.select_node(self._node_named(name) if name else None)
 
     def _category_changed(self, *_):
-        self.category = self.cat_combo.currentData()
-        self.refresh()
+        self.set_category(self.cat_combo.currentData())
+
+    def node_entries(self):
+        """Signs (not hidden) of the chosen node's whole sub-tree; None when no node is chosen."""
+        ids = self.node_ids()
+        return None if ids is None else [e for e in self.lib.entries() if e.node_id in ids]
 
     def active_counts(self, category=None):
+        if category is not None and category == self.category and self.node is not None:
+            es = self.node_entries()                                   # the sub-tree, not just same-named signs
+            return sum(1 for e in es if self.is_active(e)), len(es)
         if hasattr(self.lib, "active_counts"):
             return self.lib.active_counts(category)
         es = [e for e in self.lib.entries() if not category or e.category == category]
@@ -484,7 +836,10 @@ class LibraryTab(QWidget):
 
     def bulk(self, category, on):
         """Switch every (not hidden) sign of a category - or of all - on or off in one go."""
-        ids = [e.id for e in self.lib.entries(category=category)]
+        if category is not None and category == self.category and self.node is not None:
+            ids = [e.id for e in self.node_entries()]                  # the chosen node and its sub-categories
+        else:
+            ids = [e.id for e in self.lib.entries(category=category)]
         return self.bulk_ids(ids, on)
 
     # ---- groups: three collections and every category
@@ -636,7 +991,7 @@ class LibraryTab(QWidget):
         self.ed_notes = QPlainTextEdit(); self.ed_notes.setFixedHeight(60)
         self.ed_notes.setPlaceholderText("Notes about this sign (optional)")
         self.ed_alias = QLineEdit(); self.ed_alias.setPlaceholderText("Other words that find this sign, separated by commas")
-        self.ed_cat = QComboBox(); self.ed_cat.setEditable(True); self.ed_cat.lineEdit().setMaxLength(40)
+        self.ed_cat = cp.CategoryPicker(self.lib)
         self.ed_notes.textChanged.connect(lambda: auto_direction(self.ed_notes, self.ed_notes.toPlainText()))
         self.ed_alias.textChanged.connect(lambda t: auto_direction(self.ed_alias, t))
         for n, w in (("Notes", self.ed_notes), ("Other words", self.ed_alias), ("Category", self.ed_cat)):
@@ -714,11 +1069,13 @@ class LibraryTab(QWidget):
 
     def results(self):
         q = self._query()
-        cat = self.category
-        if q:                                    # searching looks through every sign (of the chosen category)
-            res = self.lib.search(q, limit=600)
-            return [e for e in res if e.category == cat] if cat else res
-        res = self.lib.entries(self.chk_hidden.isChecked(), category=cat)
+        ids = self.node_ids()                    # the chosen node's whole sub-tree (taxonomy), None = everything
+        if q:                                    # searching looks through every sign (of the chosen node)
+            res = self.lib.search(q, limit=600 if ids is None else 5000)
+            return [e for e in res if e.node_id in ids] if ids is not None else res
+        res = self.lib.entries(self.chk_hidden.isChecked())
+        if ids is not None:
+            res = [e for e in res if e.node_id in ids]
         c = self.chip()
         if c == "mine":
             res = [e for e in res if is_mine(e)]
@@ -735,17 +1092,17 @@ class LibraryTab(QWidget):
         self.list.setUpdatesEnabled(False); self.list.blockSignals(True)
         self.list.clear()
         sel = None
-        seen, count = {}, {}
+        variants = self.variant_numbers()
         for e in res:
-            count[e.label.casefold()] = count.get(e.label.casefold(), 0) + 1
-        for e in res:
-            k = e.label.casefold(); seen[k] = seen.get(k, 0) + 1
             it = QListWidgetItem()
-            it.setText(f"{e.label} ({seen[k]})" if count[k] > 1 else e.label)   # same word twice: told apart by number
+            var = variants.get(e.id)                        # (k, n): the k-th of n different signs for this word
+            it.setText(f"{e.label}  (variant {var[0]} of {var[1]})" if var else e.label)
             it.setData(ROLE_ID, e.id)
             n_rec = recordings_count(e)
-            it.setData(ROLE_FLAGS, dict(active=self.is_active(e), mine=n_rec, hidden=e.hidden))
+            it.setData(ROLE_FLAGS, dict(active=self.is_active(e), mine=n_rec, hidden=e.hidden,
+                                        suffix=f"(variant {var[0]} of {var[1]})" if var else ""))
             tip = e.label + (f"\n{e.category}" if e.category else "") + \
+                (f"\nThis word has {var[1]} different signs; this is variant {var[0]}. Each keeps its own examples." if var else "") + \
                 (("\n" + ", ".join(e.aliases)) if e.aliases else "") + \
                 (f"\nYou have {n_rec} recording{'s' if n_rec != 1 else ''} of this sign: open 'My recordings' below to see or delete them" if n_rec else "")
             it.setToolTip(html.escape(tip).replace("\n", "<br>")); it.setSizeHint(CELL)
@@ -761,7 +1118,7 @@ class LibraryTab(QWidget):
         sb.setValue(pos)
         q = self._query(); n = len(res)
         self.count.setText(f"{n:,} sign{'s' if n != 1 else ''}" + (f" for '{q}'" if q else ""))
-        self.update_bulk()
+        self.update_bulk(); self._update_pkg_buttons()
         self.empty.setVisible(n == 0); self.list.setVisible(n > 0); self.b_first.setVisible(False)
         if n == 0:
             if q:
@@ -779,6 +1136,18 @@ class LibraryTab(QWidget):
         if sel is None and self.cur is not None:
             self.count.setText(self.count.text() + " (the selected sign is not in this list)")
         self._vis.start()
+
+    def variant_numbers(self):
+        """{sign id: (k, n)} for the signs that share a word with others (not hidden ones), numbered by id."""
+        groups = {}
+        for e in self.lib.entries():
+            groups.setdefault(norm_text(e.label), []).append(e.id)
+        out = {}
+        for ids in groups.values():
+            if len(ids) > 1:
+                for k, i in enumerate(sorted(ids), 1):
+                    out[i] = (k, len(ids))
+        return out
 
     def _update_phrase(self, q):
         self._phrase = ([], [])
@@ -897,8 +1266,7 @@ class LibraryTab(QWidget):
         self.b_take.setText("Record my own example" if mine == 0 else "Record another example")
         self.ed_label.setText(e.label); self.ed_notes.setPlainText(e.notes)
         self.ed_alias.setText(", ".join(e.aliases))
-        self.ed_cat.clear(); self.ed_cat.addItems([c for c in self.lib.categories() if c])
-        self.ed_cat.setCurrentText(e.category)
+        self.ed_cat.refresh_tree(); self.ed_cat.set_node_id(e.node_id)
         self._fill_recordings(e)
         self.b_hide.setText("Show again" if e.hidden else "Hide this sign")
         self.b_delete.setEnabled(self.editable and e.source == "recorded")
@@ -945,6 +1313,8 @@ class LibraryTab(QWidget):
     def reload(self):
         """Re-read list / form after the library changed (also from outside this tab)."""
         keep_msg = self.ed_msg.text(), self.ed_msg.styleSheet()
+        self._tree_timer.stop()
+        self._fill_tree()
         self._fill_categories()
         self.refresh(keep=self.cur)
         self._fill_form()
@@ -971,10 +1341,14 @@ class LibraryTab(QWidget):
 
     def save(self):
         i = self.cur
-        self._do(lambda: self.lib.update(i, label=self.ed_label.text(), notes=self.ed_notes.toPlainText(),
-                                         aliases=self.parse_aliases(self.ed_alias.text()),
-                                         category=self.ed_cat.currentText()),
-                 "Saved. The new word is used in your messages right away.")
+
+        def go():
+            self.lib.update(i, label=self.ed_label.text(), notes=self.ed_notes.toPlainText(),
+                            aliases=self.parse_aliases(self.ed_alias.text()))
+            nid = self.ed_cat.node_id()
+            if nid and nid != self.lib.get(i).node_id:
+                self.lib.taxonomy.move_sign(i, nid)              # the category picker chose another place
+        self._do(go, "Saved. The new word is used in your messages right away.")
 
     def reset_sign(self):
         i = self.cur
@@ -1019,6 +1393,52 @@ class LibraryTab(QWidget):
             self.say(f"Saved {n} example(s) to {d}")
         except Exception as ex:
             self.say(f"That did not work: {ex}", err=True)
+
+    # ------------------------------------------------------------------ export / import of sign files (.lsign)
+    def open_export(self):
+        """'Export...': the dialog saves the chosen signs / category / everything to a file (GUI thread, progress box)."""
+        if not self.b_pkg_export.isEnabled():
+            return False
+        dlg = self.make_export_dialog()
+        self.run_dialog(dlg)
+        rep = getattr(dlg, "report", None)
+        if rep is not None:
+            self.say(f"Saved {rep.signs:,} sign{'s' if rep.signs != 1 else ''} to {rep.path}")
+        return rep is not None
+
+    def open_import(self):
+        """'Import...': the dialog previews a file and imports it; afterwards the list, the tree and the recogniser
+        are refreshed ONCE (the `changed` signal -> the main window pushes the templates)."""
+        if not self.can_import():
+            return False
+        dlg = self.make_import_dialog()
+        timers = (self._fill, self._vis, self._debounce)
+        for t in timers:                                     # nothing else reads the library while the batch runs
+            t.stop()
+        try:
+            self.run_dialog(dlg)
+        finally:
+            rep = getattr(dlg, "report", None)
+            self.after_import(rep, touched=getattr(dlg, "attempted", False))
+        return rep is not None
+
+    def after_import(self, rep, touched=True):
+        """Refresh after an import attempt. A successful import (rep) announces ONE change and shows a summary."""
+        if rep is not None:
+            for i in rep.changed_ids:
+                self._cache.pop((i, True), None); self._cache.pop((i, False), None)
+            self._queue = []
+        if rep is not None or touched:
+            self.reload()
+        if rep is None:
+            self._vis.start()
+            return
+        if rep.changed_ids:
+            self.changed.emit()                              # the templates reach the recogniser once
+        text = pd.result_text(rep)
+        self.say(text.split("\n")[0])
+        self.inform("Import finished", text)
+        self.message.emit(text.split("\n")[0])
 
     # ------------------------------------------------------------------ dialogs (replaceable in tests)
     def _ask(self, title, text):

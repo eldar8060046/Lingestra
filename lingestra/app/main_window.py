@@ -12,28 +12,30 @@ import html
 import json
 import math
 import os
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QRect, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QFrame, QHBoxLayout,
+from PySide6.QtCore import QEasingCurve, QPointF, QRect, QRectF, QSettings, QSize, Qt, QTimer, QVariantAnimation
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QGuiApplication, QKeySequence, QPainter, QPen, QShortcut
+from PySide6.QtWidgets import (QAbstractButton, QApplication, QButtonGroup, QComboBox, QFrame, QHBoxLayout,
                                QLabel, QListWidget, QListWidgetItem, QMainWindow, QPushButton,
-                               QScrollArea, QSlider, QStackedWidget, QStyledItemDelegate, QVBoxLayout, QWidget)
+                               QScrollArea, QSizePolicy, QSlider, QStackedWidget, QStyledItemDelegate, QVBoxLayout, QWidget)
 
 from ..library import LibraryError, SignLibrary, prepare_animation
+from . import layout_state as ls
 from . import theme
 from .library_tab import LibraryTab, my_examples
 from .new_signs_tab import NewSignsTab
 from .stage import MainStage, Segment
 from ..live.fingers import ASPECT, CAL_VERSION
 from .finger_dialog import FingerDialog
-from .widgets import (ClarifyPanel, Collapsible, Dots, NavButton, Switch, TickBox, auto_direction, btn, card, heading,
+from .widgets import (ClarifyPanel, Collapsible, Dots, NavButton, Switch, auto_direction, btn, card, heading,
                       hint, plain_label)
 
 ROOT = Path(__file__).resolve().parents[2]
-MUTED_CSS = f"color:{theme.MUTED};font-size:14px;"
+MUTED_CSS = "color:{text_muted};font-size:{fs_body}px;"     # theme templates: {tokens} follow the active theme
 SECTIONS = (("talk", "talk", "Talk"), ("signs", "signs", "My signs"),
             ("teach", "teach", "Teach a sign"), ("settings", "settings", "Settings"))
 # 'How sure must I be before writing a word' -> recogniser threshold
@@ -61,11 +63,14 @@ DELIVERY_CHOICES = (("clipboard", "Clipboard", "Copy the message and paste it in
                                            "browser extension. If the browser is not connected I copy it instead."))
 SUBMIT_HINT = ("Only works with Browser. I press Send in the chat for you, so everyone in the call sees "
                "your message at once. Off: I only type it and you press Send.")
-PILL = {   # kind -> (background, text colour)
-    "ready": ("#f1f5f9", "#475569"), "watching": ("#e0f2fe", "#075985"), "working": ("#e0f2fe", "#64748b"),
-    "got": ("#dbeafe", "#1d4ed8"),
-    "notsure": (theme.WARN_BG, "#92400e"), "unknown": (theme.WARN_BG, "#92400e"), "error": (theme.BAD_BG, "#991b1b"),
+PILL = {   # kind -> (background token, text token, text token on the dark theme): status pill under the stage
+    "ready": ("surface", "text_muted", "text_muted"), "watching": ("info_tint", "info_text", "info_text"),
+    "working": ("info_tint", "text_muted", "text_muted"), "got": ("primary_tint", "primary_hover", "primary_text"),
+    "notsure": ("warning_tint", "warning_text", "warning_text"), "unknown": ("warning_tint", "warning_text", "warning_text"),
+    "error": ("danger_tint", "danger_text", "danger_text"),
 }
+# colours of the big words on the (always dark) stage overlay: the dark theme's tokens read well on it in BOTH themes
+STAGE_WORD = {"get_ready": "warning_text", "go": "success_text", "recording": "danger_text", "oops": "danger_text"}
 
 
 def _rearm(b):
@@ -87,15 +92,160 @@ class Config:
     store_dir: str = None        # SecureStore directory (default: the app-data dir); tests use scratch dirs
 
 
-def _row(title, sub, switch):
-    """Settings row: switch on the left, bold title + small explanation on the right."""
-    w = QWidget(); h = QHBoxLayout(w); h.setContentsMargins(0, 4, 0, 4); h.setSpacing(14)
-    v = QVBoxLayout(); v.setSpacing(2)
-    v.addWidget(plain_label(title, wrap=True, style="font-size:17px;font-weight:bold;"))
+SP = theme.SPACE                       # (4, 8, 12, 16, 24, 32)
+DEFAULT_SIZE = (1360, 860)             # first-run window size
+MIN_SIZE = (900, 600)                  # the window can shrink this far (the work area then scrolls instead of clipping)
+SIDEBAR_W, RAIL_W = 196, 64            # sidebar width: full, and collapsed to an icon rail
+ANIM_MS = 140                          # sidebar collapse / expand animation (0 = instant)
+SETTINGS_MAX_W = 980
+SEG_MAX_W = 208                        # widest a segmented button grows on the Settings page
+PAD_CARD = (SP[4], SP[3], SP[4], SP[3])       # settings cards: 24 / 16
+PAD_PANEL = (SP[3], SP[3], SP[3], SP[3])      # Talk panel cards: 16 all round
+
+
+def _tone(w, token="text_muted", size="body", bold=False):
+    """Text colour + size of a label from theme tokens (re-applied on every theme change; call again to change state)."""
+    theme.style(w, "font-size:{fs_%s}px;%scolor:{%s};" % (size, "font-weight:bold;" if bold else "", token))
+
+
+def _section_label(text):
+    """The one style of every small section heading ('When a message is finished:', 'My message', ...)."""
+    return plain_label(text, wrap=True, style="font-size:{fs_body}px;font-weight:bold;color:{text_muted};")
+
+
+def _card_title(text):
+    return plain_label(text, wrap=True, style="font-size:{fs_title}px;font-weight:bold;color:{text};")
+
+
+def _divider():
+    f = QFrame(); f.setFixedHeight(1)
+    theme.style(f, "background:{border};border:none;")
+    return f
+
+
+def _settings_card(title=None, helper=None):
+    """Every card of the Settings page has the same anatomy: title, helper text, then the controls."""
+    cd = card(); v = QVBoxLayout(cd); v.setContentsMargins(*PAD_CARD); v.setSpacing(SP[2])
+    if title:
+        v.addWidget(_card_title(title))
+    if helper:
+        v.addWidget(hint(helper, theme.FONT["body"]))
+    return cd, v
+
+
+def _row(title, sub, switch, compact=False):
+    """Switch row: bold title + small explanation on the left, the switch on the right (the one on/off control)."""
+    switch.setText(title); switch.setAccessibleName(title)
+    w = QWidget(); h = QHBoxLayout(w); h.setContentsMargins(0, SP[0], 0, SP[0]); h.setSpacing(SP[3])
+    v = QVBoxLayout(); v.setSpacing(SP[0])
+    t = plain_label(title, wrap=True, style="font-size:{fs_body_lg}px;font-weight:600;color:{text};")
+    t.setMinimumHeight(switch.height() if compact else CONTROL_SM)
+    t.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+    v.addWidget(t)
     if sub:
-        v.addWidget(hint(sub, 14))
-    h.addWidget(switch, 0, Qt.AlignTop); h.addLayout(v, 1)
+        v.addWidget(hint(sub, theme.FONT["caption" if compact else "body"]))
+    h.addLayout(v, 1); h.addWidget(switch, 0, Qt.AlignTop)
     return w
+
+
+CONTROL_SM = theme.CONTROL["sm"]
+
+
+def _seg(text, tip="", checked=False, height=None, pad=14):
+    """Segmented-control button (kind 'seg'): one height / radius for every option row. Its width never drops below
+    the BOLD text (a selected segment is bold), so a label is never clipped."""
+    b = btn(text, "seg", height or theme.CONTROL["md"]); b.setCheckable(True); b.setChecked(checked)
+    if tip:
+        b.setToolTip(tip)
+    f = QFont(b.font()); f.setPixelSize(theme.FONT["body"]); f.setBold(True)
+    b.setMinimumWidth(QFontMetrics(f).horizontalAdvance(text) + 2 * pad + 6)
+    if pad != 14:                                     # narrow panel (Talk): tighter side padding (these buttons never take focus)
+        b.setStyleSheet("padding:6px %dpx;" % pad)
+    b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+    return b
+
+
+def _seg_row(items, group, store, current, handler, height=None, focus=True, max_w=None, pad=14):
+    """HBox of segmented buttons: items = ((key, text, tip), ...); store: key -> button; handler(key) on click.
+    max_w: each button stops growing there and the row stays left-aligned (wide Settings cards)."""
+    row = QHBoxLayout(); row.setSpacing(SP[1])
+    for key, text, tip in items:
+        b = _seg(text, tip, key == current, height, pad)
+        if not focus:
+            b.setFocusPolicy(Qt.NoFocus)
+        if max_w:
+            b.setMaximumWidth(max_w)
+        group.addButton(b); store[key] = b; row.addWidget(b)
+        b.clicked.connect(lambda _=False, k=key: handler(k))
+    if max_w:
+        row.addStretch(1)
+    return row
+
+
+class _MinScroll(QScrollArea):
+    """Scroll area whose minimum width is its page's: the dock around it never squeezes the page narrower than it fits."""
+
+    def minimumSizeHint(self):
+        s, w = super().minimumSizeHint(), self.widget()
+        if w is None:
+            return s
+        return QSize(max(s.width(), w.minimumSizeHint().width() + self.verticalScrollBar().sizeHint().width()), s.height())
+
+
+class _SideNav(NavButton):
+    """NavButton that can collapse to an icon-only rail cell (the label then lives in the tooltip)."""
+
+    def __init__(self, icon_name, text, parent=None):
+        super().__init__(icon_name, text, parent)
+        self.rail = False
+
+    def sizeHint(self):
+        return QSize(RAIL_W if self.rail else 170, 60)
+
+    def paintEvent(self, e):
+        if not self.rail:
+            return super().paintEvent(e)
+        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(8, 3, -8, -3)
+        on, rad = self.isChecked(), theme.RADIUS["md"]
+        if on or self.underMouse():
+            p.setPen(Qt.NoPen); p.setBrush(theme.qc("sidebar_active" if on else "sidebar_hover")); p.drawRoundedRect(r, rad, rad)
+        if self.hasFocus():
+            p.setBrush(Qt.NoBrush); p.setPen(QPen(theme.qc("focus_ring"), 2)); p.drawRoundedRect(r, rad, rad)
+        c = r.center()
+        p.drawPixmap(int(c.x() - 16), int(c.y() - 16), theme.icon(self.icon_name, "on_primary" if on else "sidebar_text", 32))
+        if self.badge:
+            bx = QRectF(c.x() + 4, c.y() - 22, 22, 22)
+            p.setPen(QPen(theme.qc("sidebar_active" if on else "sidebar_bg"), 2)); p.setBrush(theme.qc("warning")); p.drawEllipse(bx)
+            p.setPen(theme.qc("on_primary")); p.setFont(theme.make_font(13, True))
+            p.drawText(bx, Qt.AlignCenter, str(min(self.badge, 99)))
+        p.end()
+
+
+class _SidebarToggle(QAbstractButton):
+    """Chevron at the bottom of the sidebar: collapses it to the icon rail, or expands it again."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.rail = False
+        self.setFixedHeight(36); self.setCursor(Qt.PointingHandCursor); self.setFocusPolicy(Qt.TabFocus)
+        theme.bind(self, lambda w: w.update())
+
+    def sizeHint(self):
+        return QSize(RAIL_W, 36)
+
+    def paintEvent(self, e):
+        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(8, 2, -8, -2)
+        if self.underMouse():
+            p.setPen(Qt.NoPen); p.setBrush(theme.qc("sidebar_hover")); p.drawRoundedRect(r, 8, 8)
+        if self.hasFocus():
+            p.setBrush(Qt.NoBrush); p.setPen(QPen(theme.qc("focus_ring"), 2)); p.drawRoundedRect(r, 8, 8)
+        p.setBrush(Qt.NoBrush); p.setPen(QPen(theme.qc("sidebar_text"), 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        cx = r.center().x() if self.rail else r.x() + 28            # (lines up with the icons above)
+        cy, d = r.center().y(), (3.5 if self.rail else -3.5)
+        p.drawPolyline([QPointF(cx - d, cy - 6), QPointF(cx + d, cy), QPointF(cx - d, cy + 6)])
+        p.end()
 
 
 class MainWindow(QMainWindow):
@@ -120,10 +270,12 @@ class MainWindow(QMainWindow):
         self._stage_entry = None               # library id shown in the stage (example selector)
         self._learned = None                   # (sign id, example number, label) behind the 'Learned from you' bar
         self.setWindowTitle("Lingestra - talk with signs")
-        self.resize(1360, 860); self.setMinimumSize(1000, 640)
-        if QApplication.instance() is not None:
-            QApplication.setStyle("Fusion")
-        self.setStyleSheet(theme.STYLESHEET)
+        self.resize(*DEFAULT_SIZE); self.setMinimumSize(*MIN_SIZE)
+        self._layout_ready = False             # saved layout applied (changes before that are not saved)
+        self._sidebar_user = False             # the user's choice: sidebar collapsed to the icon rail
+        self._rail = None                      # what is shown now (also narrow windows show the rail)
+        self._sb_anim = None
+        theme.install(QApplication.instance())
         self._open_store()
         self._load_settings()
         self.send_policy = self._initial_send_policy()
@@ -157,6 +309,11 @@ class MainWindow(QMainWindow):
         # text fields keep the Space key themselves)
         self.space_shortcut = QShortcut(QKeySequence(Qt.Key_Space), self, activated=self._on_space)
         self._update_space()
+        self._layout_save = ls.Debounce(self._save_layout, parent=self)
+        self.workspace.changed.connect(self._layout_poke)
+        QShortcut(QKeySequence("Ctrl+B"), self, activated=self.toggle_sidebar, context=Qt.ApplicationShortcut)
+        self._restore_layout()
+        self.centralWidget().setFocus()        # nothing in the sidebar shows a focus ring until the user presses Tab
 
     # ------------------------------------------------------------------ data loading
     def _model_classes(self):
@@ -259,23 +416,24 @@ class MainWindow(QMainWindow):
         central = QWidget(); central.setObjectName("page"); self.setCentralWidget(central)
         root = QHBoxLayout(central); root.setContentsMargins(0, 0, 0, 0); root.setSpacing(0)
         root.addWidget(self._build_sidebar())
+        central.setFocusPolicy(Qt.ClickFocus)
         self.pages = QStackedWidget(); root.addWidget(self.pages, 1)
 
         # ---- workspace: big view on the left, the section's panel on the right
         work = QWidget(); work.setObjectName("page")
-        wh = QHBoxLayout(work); wh.setContentsMargins(18, 18, 18, 18); wh.setSpacing(18)
+        wh = QHBoxLayout(work); wh.setContentsMargins(12, 6, 12, 6); wh.setSpacing(0)
         left = QWidget(); left.setObjectName("page"); lv = QVBoxLayout(left); lv.setContentsMargins(0, 0, 0, 0); lv.setSpacing(10)
-        left.setMinimumWidth(440)
+        self.left = left
         self.stage = MainStage(); self.camera = self.stage.camera
         lv.addWidget(self.stage, 1)
         lv.addWidget(self._build_talk_strip())
         self.status = QLabel(self.store_error); self.status.setWordWrap(True); self.status.setTextFormat(Qt.PlainText)
-        self.status.setStyleSheet(f"color:{theme.BAD if self.store_error else theme.MUTED};font-size:14px;")
+        _tone(self.status, "danger_text" if self.store_error else "text_muted")
         self.status.setVisible(bool(self.store_error))
         lv.addWidget(self.status)
-        wh.addWidget(left, 5)
-        self.panels = QStackedWidget(); self.panels.setMinimumWidth(420)
-        wh.addWidget(self.panels, 4)
+        self.panels = QStackedWidget()
+        self.workspace = ls.Workspace(left, self.panels)         # Camera | Panels: draggable, resizable, floatable docks
+        wh.addWidget(self.workspace)
         st = self.stage
         st.take_changed.connect(self._on_take)
         st.keep.connect(self._capture_keep); st.retake.connect(self._capture_retake)
@@ -307,40 +465,155 @@ class MainWindow(QMainWindow):
         self.show_section("talk")
 
     def _build_sidebar(self):
-        sb = QFrame(); sb.setObjectName("sidebar"); sb.setFixedWidth(196)
-        v = QVBoxLayout(sb); v.setContentsMargins(6, 18, 6, 14); v.setSpacing(4)
-        title = plain_label("Lingestra", style="font-size:24px;font-weight:bold;color:#ffffff;padding-left:12px;")
-        v.addWidget(title)
-        v.addWidget(plain_label("Talk with signs", style="font-size:14px;color:#94a3b8;padding-left:12px;"))
-        v.addSpacing(16)
+        sb = QFrame(); sb.setObjectName("sidebar"); sb.setFixedWidth(SIDEBAR_W); self.sidebar = sb
+        v = QVBoxLayout(sb); v.setContentsMargins(SP[1], SP[4], SP[1], SP[3]); v.setSpacing(SP[0]); self._sb_layout = v
+        self.sb_title = plain_label("Lingestra", style="font-size:{fs_h2}px;font-weight:bold;color:{on_primary};padding-left:12px;")
+        v.addWidget(self.sb_title)
+        self.sb_sub = plain_label("Talk with signs", style="font-size:{fs_body}px;color:{sidebar_text};padding-left:12px;")
+        v.addWidget(self.sb_sub)
+        v.addSpacing(SP[3])
         self.nav = {}
         for key, ic, text in SECTIONS:
-            b = NavButton(ic, text); self.nav[key] = b
+            b = _SideNav(ic, text); self.nav[key] = b
             b.clicked.connect(lambda _=False, k=key: self.show_section(k)); v.addWidget(b)
         v.addStretch(1)
-        self.help_btn = NavButton("help", "How it works"); self.help_btn.setAutoExclusive(False)
+        sep = QFrame(); sep.setFixedHeight(1); theme.style(sep, "background:{sidebar_hover};border:none;")
+        v.addWidget(sep); v.addSpacing(SP[0])
+        self.help_btn = _SideNav("help", "How it works"); self.help_btn.setAutoExclusive(False)
         self.help_btn.clicked.connect(self.show_help); v.addWidget(self.help_btn)
+        self.sb_toggle = _SidebarToggle(); self.sb_toggle.clicked.connect(self.toggle_sidebar)
+        v.addWidget(self.sb_toggle)
         return sb
+
+    # ------------------------------------------------------------------ sidebar: full width <-> icon rail
+    @property
+    def sidebar_collapsed(self):
+        """True while the sidebar is (or is becoming) the icon rail."""
+        return bool(self._rail)
+
+    def _want_rail(self):
+        """The user's choice, or no room for the full sidebar next to camera + panels."""
+        return self._sidebar_user or self.width() < SIDEBAR_W + 2 * 12 + self.workspace.side_by_side_min()
+
+    def toggle_sidebar(self):
+        self.set_sidebar_collapsed(not self._rail)
+
+    def set_sidebar_collapsed(self, on, animate=True, save=True):
+        """Collapse the sidebar to a ~64 px icon rail (labels move to tooltips) or expand it. Remembered."""
+        self._sidebar_user = bool(on)
+        self._apply_sidebar(animate)
+        if save:
+            self._layout_poke()
+
+    def _apply_sidebar(self, animate=False):
+        rail = self._want_rail()
+        if rail == self._rail:
+            return
+        first, self._rail = self._rail is None, rail
+        target = RAIL_W if rail else SIDEBAR_W
+        if self._sb_anim is not None:
+            self._sb_anim.stop()
+        if animate and not first and ANIM_MS > 0 and self.isVisible():
+            if not rail:
+                self._rail_look(False)                       # labels come back first, then the bar widens
+            a = self._sb_anim = QVariantAnimation(self)
+            a.setDuration(ANIM_MS); a.setEasingCurve(QEasingCurve.InOutCubic)
+            a.setStartValue(self.sidebar.width()); a.setEndValue(target)
+            a.valueChanged.connect(lambda x: self._sb_width(int(x)))
+            a.finished.connect(lambda: (self._sb_width(target), self._rail_look(rail)))
+            a.start()
+        else:
+            self._sb_width(target); self._rail_look(rail)
+
+    def _sb_width(self, w):
+        self.sidebar.setFixedWidth(w)
+        m = max(0, min(SP[1], (w - RAIL_W) // 4))            # side margins shrink with the bar: the rail cells touch its edges
+        self._sb_layout.setContentsMargins(m, SP[4], m, SP[3])
+
+    def _rail_look(self, rail):
+        """Labels hidden and tooltips on (rail), or the other way round."""
+        self.sb_title.setVisible(not rail); self.sb_sub.setVisible(not rail)
+        for key, ic, text in SECTIONS:
+            self.nav[key].rail = rail; self.nav[key].setToolTip(text if rail else ""); self.nav[key].update()
+        self.help_btn.rail = rail; self.help_btn.setToolTip(self.help_btn.text() if rail else ""); self.help_btn.update()
+        tip = "Expand the sidebar  (Ctrl+B)" if rail else "Collapse the sidebar  (Ctrl+B)"
+        self.sb_toggle.rail = rail; self.sb_toggle.setToolTip(tip); self.sb_toggle.setAccessibleName(tip); self.sb_toggle.update()
+
+    # ------------------------------------------------------------------ saved layout
+    def _layout_poke(self, *_):
+        if self._layout_ready and self.isVisible():
+            self._layout_save.poke()
+
+    def _save_layout(self):
+        """Write window, work-area arrangement, sidebar and library divider to QSettings ('ui/' keys)."""
+        if not self._layout_ready:
+            return
+        if ls.window_restore_enabled():
+            ls.save_window(self)
+        if not self.workspace._quiet or self.workspace._auto is not None:
+            ls.write(ls.K_WORKSPACE, self.workspace.state())
+        ls.write(ls.K_SIDEBAR, int(self._sidebar_user))
+        self.lib_tab.flush_layout()
+
+    def _restore_layout(self):
+        """Apply what was saved last time. Anything missing, old or damaged is ignored (the defaults stay)."""
+        try:
+            if ls.window_restore_enabled():
+                ls.restore_window(self)
+            self._sidebar_user = ls.read_bool(ls.K_SIDEBAR, False)
+            state = ls.read(ls.K_WORKSPACE)
+            if state is not None:
+                self.workspace.restore(state)
+        except Exception:
+            pass
+        self._apply_sidebar(False)
+        QTimer.singleShot(0, self._layout_open)
+
+    def _layout_open(self):
+        self._layout_ready = True
+
+    def reset_layout(self):
+        """Camera, panels, sidebar and dividers back where they started (applied at once, saved choices forgotten)."""
+        self._layout_save.cancel()
+        self.workspace.reset()
+        self._sidebar_user = False; self._apply_sidebar(False)
+        self.lib_tab.reset_layout()
+        ls.clear()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if hasattr(self, "workspace"):
+            self._apply_sidebar(False)
+        self._layout_poke()
+
+    def moveEvent(self, e):
+        super().moveEvent(e)
+        self._layout_poke()
 
     def _build_talk_strip(self):
         """Under the camera on the Talk screen: friendly status pill, 'how sure' dots, 'did you mean' buttons."""
-        self.talk_strip = w = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(0, 0, 0, 0); v.setSpacing(8)
-        row = QHBoxLayout(); row.setSpacing(10)
+        self.talk_strip = w = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(0, 0, 0, 0); v.setSpacing(SP[1])
+        row = QHBoxLayout(); row.setSpacing(SP[1])
         self.pill = QLabel(); self.pill.setTextFormat(Qt.PlainText); self.pill.setWordWrap(True)
-        self.pill.setMinimumHeight(60)
-        self.pill_btn = btn("Teach it", "primary", 52, size_px=17); self.pill_btn.hide()
+        self.pill.setMinimumHeight(56); self.pill.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        theme.bind(self.pill, lambda _w: self._style_pill())            # state colours follow the theme
+        self.pill_btn = btn("Teach it", "primary", theme.CONTROL["lg"], size_px=theme.FONT["title"]); self.pill_btn.hide()
         self.pill_btn.clicked.connect(lambda: self.show_section("teach"))
         self.dots = Dots()
-        self.dots_box = QWidget(); db = QVBoxLayout(self.dots_box); db.setContentsMargins(0, 0, 0, 0); db.setSpacing(0)
-        self.sure_word = plain_label("How sure I am", style=f"font-size:15px;font-weight:bold;color:{theme.MUTED};")
+        self.dots_box = QFrame(); self.dots_box.setObjectName("dotsbox"); self.dots_box.setMinimumHeight(56)
+        db = QVBoxLayout(self.dots_box); db.setContentsMargins(SP[2], SP[0], SP[2], SP[0]); db.setSpacing(0)
+        db.setAlignment(Qt.AlignCenter)
+        self.sure_word = plain_label("How sure I am", style="font-size:{fs_caption}px;font-weight:bold;color:{text_muted};")
         db.addWidget(self.sure_word, 0, Qt.AlignHCenter)
         db.addWidget(self.dots, 0, Qt.AlignHCenter)
+        theme.style(self.dots_box, "QFrame#dotsbox{background:{surface};border:1px solid {border};border-radius:{radius_lg}px;}")
         self.dots_box.hide()
         row.addWidget(self.pill, 1); row.addWidget(self.pill_btn); row.addWidget(self.dots_box)
         v.addLayout(row)
-        self.send_note_row = QWidget(); nr = QHBoxLayout(self.send_note_row); nr.setContentsMargins(0, 0, 0, 0)
-        self.send_note = plain_label("", wrap=True, style=f"font-size:16px;font-weight:bold;color:{theme.WARN};")
-        b_cancel = btn("Cancel", "", 44); b_cancel.clicked.connect(self._cancel_send)
+        self.send_note_row = card("warncard"); nr = QHBoxLayout(self.send_note_row)
+        nr.setContentsMargins(SP[3], SP[1], SP[3], SP[1]); nr.setSpacing(SP[2])
+        self.send_note = plain_label("", wrap=True, style="font-size:{fs_body_lg}px;font-weight:bold;color:{warning_text};")
+        b_cancel = btn("Cancel", "", theme.CONTROL["md"]); b_cancel.clicked.connect(self._cancel_send)
         nr.addWidget(self.send_note, 1); nr.addWidget(b_cancel)
         self.send_note_row.hide(); v.addWidget(self.send_note_row)
         self.clarify = ClarifyPanel()
@@ -349,9 +622,10 @@ class MainWindow(QMainWindow):
         v.addWidget(self.clarify)
         # 'Saved' bar (after a correction was saved as another example; Undo for ~15 s). It sits right under the
         # question panel, where the question just disappeared, so nothing below it jumps while the user signs.
-        self.learn_bar = card("softcard"); lbh = QHBoxLayout(self.learn_bar); lbh.setContentsMargins(16, 8, 16, 8)
-        self.learn_lbl = plain_label("", wrap=True, style="font-size:15px;")
-        self.learn_undo = btn("Undo", "", 40); self.learn_undo.clicked.connect(self._undo_learn)
+        self.learn_bar = card("softcard"); lbh = QHBoxLayout(self.learn_bar)
+        lbh.setContentsMargins(SP[3], SP[1], SP[3], SP[1]); lbh.setSpacing(SP[2])
+        self.learn_lbl = plain_label("", wrap=True, style="font-size:{fs_body_lg}px;color:{text};")
+        self.learn_undo = btn("Undo", "", theme.CONTROL["md"]); self.learn_undo.clicked.connect(self._undo_learn)
         lbh.addWidget(self.learn_lbl, 1); lbh.addWidget(self.learn_undo)
         self.learn_bar.hide(); v.addWidget(self.learn_bar)
         self._learn_timer = QTimer(self); self._learn_timer.setSingleShot(True)
@@ -359,113 +633,110 @@ class MainWindow(QMainWindow):
         return w
 
     def _build_talk_panel(self):
-        sa = QScrollArea(); sa.setWidgetResizable(True)
+        sa = _MinScroll(); sa.setWidgetResizable(True)
         sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)       # the panel is built to fit; no sideways scrolling
-        inner = QWidget(); inner.setObjectName("page"); v = QVBoxLayout(inner); v.setContentsMargins(0, 0, 8, 0); v.setSpacing(12)
+        inner = QWidget(); inner.setObjectName("page"); v = QVBoxLayout(inner); v.setContentsMargins(0, 0, SP[1], 0); v.setSpacing(SP[3])
         v.setAlignment(Qt.AlignTop)
         sa.setWidget(inner)
 
-        # first-run 'How it works'
-        self.help_card = card("softcard"); hv = QVBoxLayout(self.help_card); hv.setContentsMargins(18, 14, 18, 14)
-        hv.addWidget(heading("How it works", 22))
-        steps = QHBoxLayout(); steps.setSpacing(10)
+        # first-run 'How it works': three short steps, one per row
+        self.help_card = card("softcard"); hv = QVBoxLayout(self.help_card)
+        hv.setContentsMargins(*PAD_PANEL); hv.setSpacing(SP[2])
+        hv.addWidget(heading("How it works", theme.FONT["h2"]))
         for ic, t, d in (("teach", "1. Teach your signs", "Show me a sign on the camera. I remember it."),
                          ("toggle", "2. Turn them on", "In 'My signs', switch on the signs you want to use."),
                          ("send", "3. Sign and send", "Sign to the camera. I write the words and send them to your chat.")):
-            col = QVBoxLayout(); col.setSpacing(4)
-            pic = QLabel(); pic.setPixmap(theme.icon(ic, 56, "#ffffff", bg=theme.PRIMARY)); pic.setFixedSize(56, 56)
-            col.addWidget(pic); col.addWidget(plain_label(t, wrap=True, style="font-size:16px;font-weight:bold;"))
-            col.addWidget(hint(d, 13)); col.addStretch(1); steps.addLayout(col, 1)
-        hv.addLayout(steps)
-        self.help_ok = btn("Got it, let's start", "primary", 46); self.help_ok.clicked.connect(self.dismiss_help)
+            r = QHBoxLayout(); r.setSpacing(SP[2])
+            pic = QLabel(); pic.setFixedSize(40, 40)
+            theme.bind(pic, lambda w, ic=ic: w.setPixmap(theme.icon(ic, "on_primary", 40, bg="primary")))
+            txt = QVBoxLayout(); txt.setSpacing(0)
+            txt.addWidget(plain_label(t, wrap=True, style="font-size:{fs_body_lg}px;font-weight:bold;color:{text};"))
+            txt.addWidget(hint(d, theme.FONT["body"]))
+            r.addWidget(pic, 0, Qt.AlignTop); r.addLayout(txt, 1); hv.addLayout(r)
+        self.help_ok = btn("Got it, let's start", "primary", theme.CONTROL["md"]); self.help_ok.clicked.connect(self.dismiss_help)
         hv.addWidget(self.help_ok, 0, Qt.AlignLeft)
         v.addWidget(self.help_card)
         self.help_card.setVisible(not self.settings.get("seen_help", False))
 
         # store problem
-        self.store_card = card("warncard"); sv = QVBoxLayout(self.store_card); sv.setContentsMargins(18, 14, 18, 14)
-        sv.addWidget(plain_label(self.store_error, wrap=True, style=f"font-size:15px;color:#92400e;"))
+        self.store_card = card("warncard"); sv = QVBoxLayout(self.store_card); sv.setContentsMargins(*PAD_PANEL)
+        sv.addWidget(plain_label(self.store_error, wrap=True, style="font-size:{fs_body_lg}px;color:{warning_text};"))
         self.store_card.setVisible(bool(self.store_error))
         v.addWidget(self.store_card)
 
         # nothing taught yet
-        self.empty_card = card("softcard"); ev = QVBoxLayout(self.empty_card); ev.setContentsMargins(18, 14, 18, 14)
-        ev.addWidget(heading("Let's teach me your first sign", 20))
-        ev.addWidget(hint("I don't know any of your signs yet. It only takes a moment: show me a sign and give it a word.", 15))
-        self.b_first = btn("Teach my first sign", "primary", 56, size_px=18)
+        self.empty_card = card("softcard"); ev = QVBoxLayout(self.empty_card)
+        ev.setContentsMargins(*PAD_PANEL); ev.setSpacing(SP[1])
+        ev.addWidget(heading("Let's teach me your first sign", theme.FONT["title"]))
+        ev.addWidget(hint("I don't know any of your signs yet. It only takes a moment: show me a sign and give it a word.",
+                          theme.FONT["body_lg"]))
+        self.b_first = btn("Teach my first sign", "primary", theme.CONTROL["lg"], size_px=theme.FONT["title"])
         self.b_first.clicked.connect(lambda: self.show_section("teach")); ev.addWidget(self.b_first)
         v.addWidget(self.empty_card)
 
         # too many signs switched on: slower and more mix-ups
-        self.many_card = card("warncard"); mv = QVBoxLayout(self.many_card); mv.setContentsMargins(18, 12, 18, 12); mv.setSpacing(6)
-        self.many_text = plain_label("", wrap=True, style="font-size:15px;color:#92400e;")
-        self.b_many = btn("Choose which signs to switch off", "", 44); self.b_many.clicked.connect(self._show_switched_on)
+        self.many_card = card("warncard"); mv = QVBoxLayout(self.many_card); mv.setContentsMargins(*PAD_PANEL); mv.setSpacing(SP[1])
+        self.many_text = plain_label("", wrap=True, style="font-size:{fs_body_lg}px;color:{warning_text};")
+        self.b_many = btn("Choose which signs to switch off", "", theme.CONTROL["md"]); self.b_many.clicked.connect(self._show_switched_on)
         mv.addWidget(self.many_text); mv.addWidget(self.b_many, 0, Qt.AlignLeft)
         self.many_card.hide(); v.addWidget(self.many_card)
 
-        # sentence
-        sc = card(); scv = QVBoxLayout(sc); scv.setContentsMargins(18, 14, 18, 14); scv.setSpacing(10)
-        scv.addWidget(plain_label("My message", style=f"font-size:15px;color:{theme.MUTED};font-weight:bold;"))
+        # message: the sentence, what to do with it, then how it is sent
+        sc = card(); scv = QVBoxLayout(sc); scv.setContentsMargins(*PAD_PANEL); scv.setSpacing(SP[2])
+        scv.addWidget(_section_label("My message"))
+        msg = QVBoxLayout(); msg.setSpacing(SP[1])
         self.caption = QLabel(); self.caption.setWordWrap(True); self.caption.setTextFormat(Qt.PlainText)
-        self.caption.setMinimumHeight(96); self.caption.setAlignment(Qt.AlignLeft | Qt.AlignTop)
-        scv.addWidget(self.caption)
-        self.send_hint = hint("", 14)
-        scv.addWidget(self.send_hint)
-        scv.addWidget(plain_label("When a message is finished:", style=f"font-size:14px;font-weight:bold;color:{theme.MUTED};"))
-        pr = QHBoxLayout(); pr.setSpacing(6)
-        self.policy_group = QButtonGroup(self); self.policy_btns = {}
-        for key, text, tip in SEND_POLICIES:
-            b = btn(text, "seg", 44); b.setCheckable(True); b.setToolTip(tip); b.setFocusPolicy(Qt.NoFocus)
-            b.setChecked(key == self.send_policy)
-            self.policy_group.addButton(b); self.policy_btns[key] = b; pr.addWidget(b)
-            b.clicked.connect(lambda _=False, k=key: self.set_send_policy(k))
-        scv.addLayout(pr)
-        scv.addWidget(plain_label("Add how sure I was and how fast:", style=f"font-size:14px;font-weight:bold;color:{theme.MUTED};"))
-        mr = QHBoxLayout(); mr.setSpacing(6)
-        self.meta_group = QButtonGroup(self); self.meta_btns = {}
-        for key, text, tip in META_CHOICES:
-            b = btn(text, "seg", 44); b.setCheckable(True); b.setToolTip(tip); b.setFocusPolicy(Qt.NoFocus)
-            b.setChecked(key == self.meta_mode)
-            self.meta_group.addButton(b); self.meta_btns[key] = b; mr.addWidget(b)
-            b.clicked.connect(lambda _=False, k=key: self.set_meta_mode(k))
-        scv.addLayout(mr)
-        scv.addWidget(hint("Everyone in the meeting will see this note with your message.", 14))
-        scv.addWidget(plain_label("Where should my message go?", style=f"font-size:14px;font-weight:bold;color:{theme.MUTED};"))
-        dr = QHBoxLayout(); dr.setSpacing(6)
-        self.delivery_group = QButtonGroup(self); self.delivery_btns = {}
-        for key, text, tip in DELIVERY_CHOICES:
-            b = btn(text, "seg", 44); b.setCheckable(True); b.setToolTip(tip); b.setFocusPolicy(Qt.NoFocus)
-            b.setChecked(key == self.delivery)
-            self.delivery_group.addButton(b); self.delivery_btns[key] = b; dr.addWidget(b)
-            b.clicked.connect(lambda _=False, k=key: self.set_delivery(k))
-        scv.addLayout(dr)
-        self.submit_cb = TickBox("Press Send for me after typing")
-        self.submit_cb.setFocusPolicy(Qt.NoFocus)         # the Space key must never toggle it by accident
-        self.submit_cb.setChecked(self.submit_after_typing)
-        self.submit_cb.setToolTip(SUBMIT_HINT)
-        self.submit_cb.toggled.connect(self.set_submit_after_typing)
-        scv.addWidget(self.submit_cb)
-        self.submit_hint = hint(SUBMIT_HINT, 14)
-        scv.addWidget(self.submit_hint)
-        br = QHBoxLayout(); br.setSpacing(8)
-        self.b_send = btn("Send now", "primary", 60, icon_name="send", size_px=19)
-        self.b_undo = btn("Undo last word", "", 60); self.b_clear = btn("Clear", "danger", 60)
+        self.caption.setMinimumHeight(48); self.caption.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        msg.addWidget(self.caption)
+        self.send_hint = hint("", theme.FONT["body"])
+        msg.addWidget(self.send_hint)
+        scv.addLayout(msg)
+        br = QHBoxLayout(); br.setSpacing(SP[1])
+        self.b_send = btn("Send now", "primary", theme.CONTROL["lg"], icon_name="send", size_px=theme.FONT["title"])
+        self.b_undo = btn("Undo last word", "", theme.CONTROL["lg"]); self.b_clear = btn("Clear", "danger", theme.CONTROL["lg"])
         self.b_send.clicked.connect(self.send_now); self.b_undo.clicked.connect(self.undo_word)
         self.b_clear.clicked.connect(self.clear_sentence)
         for b_ in (self.b_send, self.b_undo, self.b_clear):
             b_.setFocusPolicy(Qt.NoFocus)             # the Space key must never press one of these by accident
         br.addWidget(self.b_send, 3); br.addWidget(self.b_undo, 2); br.addWidget(self.b_clear, 1)
         scv.addLayout(br)
+        scv.addWidget(_divider())
+
+        def group(title, items, grp, store, current, handler, note=None):
+            g = QVBoxLayout(); g.setSpacing(SP[1])
+            g.addWidget(_section_label(title))
+            g.addLayout(_seg_row(items, grp, store, current, handler, focus=False, pad=10))
+            if note:
+                g.addWidget(hint(note, theme.FONT["body"]))
+            scv.addLayout(g)
+            return g
+        self.policy_group = QButtonGroup(self); self.policy_btns = {}
+        group("When a message is finished:", SEND_POLICIES, self.policy_group, self.policy_btns,
+              self.send_policy, self.set_send_policy)
+        self.meta_group = QButtonGroup(self); self.meta_btns = {}
+        group("Add how sure I was and how fast:", META_CHOICES, self.meta_group, self.meta_btns, self.meta_mode,
+              self.set_meta_mode, note="Everyone in the meeting will see this note with your message.")
+        self.delivery_group = QButtonGroup(self); self.delivery_btns = {}
+        dg = group("Where should my message go?", DELIVERY_CHOICES, self.delivery_group, self.delivery_btns,
+                   self.delivery, self.set_delivery)
+        # the on/off option and its explanation read as ONE row (title + hint left, switch right)
+        self.submit_cb = Switch(self.submit_after_typing)
+        self.submit_cb.setFocusPolicy(Qt.NoFocus)         # the Space key must never toggle it by accident
+        self.submit_cb.setToolTip(SUBMIT_HINT)
+        self.submit_cb.toggled.connect(self.set_submit_after_typing)
+        row = _row("Press Send for me after typing", SUBMIT_HINT, self.submit_cb, compact=True)
+        self.submit_hint = row.findChildren(QLabel)[-1]
+        dg.addSpacing(SP[0]); dg.addWidget(row)
         v.addWidget(sc)
 
         # the last message that was sent (only the last one - no log)
-        hc = card(); hcv = QVBoxLayout(hc); hcv.setContentsMargins(18, 14, 18, 14); hcv.setSpacing(4)
-        hcv.addWidget(plain_label("Last message sent", style=f"font-size:15px;color:{theme.MUTED};font-weight:bold;"))
-        self.last_empty = hint("Nothing sent yet.", 15)
+        hc = card(); hcv = QVBoxLayout(hc); hcv.setContentsMargins(*PAD_PANEL); hcv.setSpacing(SP[0])
+        hcv.addWidget(_section_label("Last message sent"))
+        self.last_empty = hint("Nothing sent yet.", theme.FONT["body_lg"])
         self.last_text = QLabel(); self.last_text.setWordWrap(True); self.last_text.setTextFormat(Qt.PlainText)
-        self.last_text.setStyleSheet(f"font-size:24px;font-weight:bold;color:{theme.TEXT};")
+        theme.style(self.last_text, "font-size:{fs_h2}px;font-weight:bold;color:{text};")
         self.last_meta = QLabel(); self.last_meta.setTextFormat(Qt.PlainText)
-        self.last_meta.setStyleSheet(f"font-size:15px;color:{theme.MUTED};")
+        _tone(self.last_meta, "text_muted", "body")
         self.last_status = QLabel(); self.last_status.setTextFormat(Qt.PlainText)
         hcv.addWidget(self.last_empty); hcv.addWidget(self.last_text); hcv.addWidget(self.last_meta); hcv.addWidget(self.last_status)
         self.last_text.hide(); self.last_status.hide(); self.last_meta.hide()
@@ -486,63 +757,62 @@ class MainWindow(QMainWindow):
 
     def _build_settings(self):
         sa = QScrollArea(); sa.setWidgetResizable(True)
-        inner = QWidget(); inner.setObjectName("page"); outer = QHBoxLayout(inner); outer.setContentsMargins(24, 18, 24, 18)
-        col = QWidget(); col.setObjectName("page"); col.setMaximumWidth(780)
-        v = QVBoxLayout(col); v.setContentsMargins(0, 0, 0, 0); v.setSpacing(14); v.setAlignment(Qt.AlignTop)
-        outer.addStretch(1); outer.addWidget(col, 10); outer.addStretch(1)
+        inner = QWidget(); inner.setObjectName("page"); outer = QHBoxLayout(inner)
+        outer.setContentsMargins(SP[4], SP[3], SP[4], SP[4])
+        col = QWidget(); col.setObjectName("page"); col.setMaximumWidth(SETTINGS_MAX_W)
+        col.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        v = QVBoxLayout(col); v.setContentsMargins(0, 0, 0, 0); v.setSpacing(SP[3]); v.setAlignment(Qt.AlignTop)
+        outer.addStretch(1); outer.addWidget(col, 1000, Qt.AlignTop); outer.addStretch(1)   # fills the width up to the maximum, then centred
         sa.setWidget(inner)
-        v.addWidget(heading("Settings", 26))
+        v.addWidget(heading("Settings", theme.FONT["h1"]))
+
+        # appearance
+        v.addWidget(self._build_appearance_card())
 
         # camera
-        c1 = card(); c1v = QVBoxLayout(c1); c1v.setContentsMargins(18, 14, 18, 14); c1v.setSpacing(8)
-        c1v.addWidget(heading("Camera", 19))
-        self.cam_status = plain_label("Starting the camera...", wrap=True, style=f"font-size:15px;color:{theme.MUTED};")
+        c1, c1v = _settings_card("Camera")
+        self.cam_status = plain_label("Starting the camera...", wrap=True, style=f"font-size:{{fs_body_lg}}px;color:{{text_muted}};")
         c1v.addWidget(self.cam_status)
         # the only source is a webcam; with several cameras attached the user picks one (hidden when there is just one)
         self._dev_source = self._dev_source_spec(self.cfg.source)     # developer/demo override from --source / Config only
-        self.cam_sel = QComboBox(); self.cam_sel.setMinimumHeight(46)
+        self.cam_sel = QComboBox(); self.cam_sel.setMinimumHeight(theme.CONTROL["md"])
         self._fill_cameras()
-        self.b_apply = btn("Restart camera", "primary", 48); self.b_apply.clicked.connect(self._use_webcam)
-        self.mirror_cb = TickBox("Mirror my camera (like looking in a mirror)")
-        self.mirror_cb.setChecked(True); self.mirror_cb.toggled.connect(lambda on: self.set_mirror(on))
-        self.cam_src_sel = QComboBox(); self.cam_src_sel.setMinimumHeight(46)
+        self.b_apply = btn("Restart camera", "primary", theme.CONTROL["md"]); self.b_apply.clicked.connect(self._use_webcam)
+        self.mirror_cb = Switch(True); self.mirror_cb.toggled.connect(lambda on: self.set_mirror(on))
+        self.cam_src_sel = QComboBox(); self.cam_src_sel.setMinimumHeight(theme.CONTROL["md"])
         self.cam_src_sel.addItem("This computer's webcam", "local")
         self.cam_src_sel.addItem("The browser's camera", "browser")
         self.cam_src_sel.setCurrentIndex(self.cam_src_sel.findData(self.camera_source))
         self.cam_src_sel.currentIndexChanged.connect(self._camera_source_chosen)
         self.cam_src_sel.setVisible(self.allow_browser_camera)        # only after the user allowed it (Browser connection card)
-        self.cam_src_note = hint("", 13); self.cam_src_note.setVisible(False)
+        self.cam_src_note = hint("", theme.FONT["body"]); self.cam_src_note.setVisible(False)
         c1v.addWidget(self.cam_src_sel); c1v.addWidget(self.cam_src_note)
         c1v.addWidget(self.cam_sel); c1v.addWidget(self.b_apply, 0, Qt.AlignLeft)
-        c1v.addWidget(self.mirror_cb)
-        c1v.addWidget(hint("Mirror also flips the sign pictures and animations, so you can copy them like in a mirror. "
-                           "I always read your real, unflipped hands.", 13))
+        c1v.addWidget(_divider())
+        c1v.addWidget(_row("Mirror my camera (like looking in a mirror)",
+                           "Mirror also flips the sign pictures and animations, so you can copy them like in a mirror. "
+                           "I always read your real, unflipped hands.", self.mirror_cb))
         self.cam_sel.currentIndexChanged.connect(self._camera_chosen)
         self.cam_sel.setEnabled(not self._browser_mode_on())
         v.addWidget(c1)
 
         # how sure
-        c2 = card(); c2v = QVBoxLayout(c2); c2v.setContentsMargins(18, 14, 18, 14); c2v.setSpacing(8)
-        c2v.addWidget(heading("How sure must I be before writing a word?", 19))
-        sr = QHBoxLayout(); sr.setSpacing(8)
+        c2, c2v = _settings_card("How sure must I be before writing a word?")
         self.sure_group = QButtonGroup(self); self.sure_btns = {}
-        for key, text, val, tip in SURE_LEVELS:
-            b = btn(text, "seg", 50); b.setCheckable(True); b.setToolTip(tip)
-            self.sure_group.addButton(b); self.sure_btns[key] = b; sr.addWidget(b)
-            b.clicked.connect(lambda _=False, v_=val: self.thr.setValue(int(round(v_ * 100))))
-        c2v.addLayout(sr)
-        self.sure_hint = hint("", 14); c2v.addWidget(self.sure_hint)
-        c2v.addWidget(plain_label("When I hold my hands still, write the word after...", style="font-size:16px;font-weight:bold;"))
-        hr_ = QHBoxLayout(); hr_.setSpacing(8)
-        self.hold_group = QButtonGroup(self); self.hold_btns = {}
+        c2v.addLayout(_seg_row([(k, t, tip) for k, t, _v, tip in SURE_LEVELS], self.sure_group, self.sure_btns, None,
+                               lambda k: self.thr.setValue(int(round(next(x[2] for x in SURE_LEVELS if x[0] == k) * 100))),
+                               max_w=SEG_MAX_W))
+        self.sure_hint = hint("", theme.FONT["body"]); c2v.addWidget(self.sure_hint)
+        c2v.addWidget(_divider())
+        c2v.addWidget(_section_label("When I hold my hands still, write the word after..."))
         cur = float(self.settings.get("hold_commit_s", 1.6))
         near_h = min(HOLD_LEVELS, key=lambda lv: abs(lv[2] - cur))
-        for key, text, val, tip in HOLD_LEVELS:
-            b = btn(text, "seg", 46); b.setCheckable(True); b.setToolTip(tip); b.setChecked(key == near_h[0])
-            self.hold_group.addButton(b); self.hold_btns[key] = b; hr_.addWidget(b)
-            b.clicked.connect(lambda _=False, v_=val: self.set_hold_commit(v_))
-        c2v.addLayout(hr_)
-        self.hold_hint = hint(near_h[3], 14); c2v.addWidget(self.hold_hint)
+        self.hold_group = QButtonGroup(self); self.hold_btns = {}
+        c2v.addLayout(_seg_row([(k, t, tip) for k, t, _v, tip in HOLD_LEVELS], self.hold_group, self.hold_btns, near_h[0],
+                               lambda k: self.set_hold_commit(next(x[2] for x in HOLD_LEVELS if x[0] == k)),
+                               max_w=SEG_MAX_W))
+        self.hold_hint = hint(near_h[3], theme.FONT["body"]); c2v.addWidget(self.hold_hint)
+        c2v.addWidget(_divider())
         self.continuous_sw = Switch(bool(self.settings.get("continuous", True)))
         self.continuous_sw.toggled.connect(self._on_continuous)
         c2v.addWidget(_row("I can sign several signs in a row without lowering my hands",
@@ -552,38 +822,39 @@ class MainWindow(QMainWindow):
         v.addWidget(c2)
 
         # sending + model
-        c3 = card(); c3v = QVBoxLayout(c3); c3v.setContentsMargins(18, 14, 18, 14); c3v.setSpacing(6)
-        c3v.addWidget(hint("What happens to a finished message (copy it automatically, send it with the Space bar, or do "
-                           "nothing) is chosen with the three buttons under 'My message' on the Talk screen. When I copy a "
-                           "message I paste it into the window you have open after a 3 second countdown - so click your "
-                           "chat box during the countdown. 'Add how sure I was and how fast' (same place) adds a short note to the "
-                           "message that everyone in the meeting can see.", 14))
+        c3, c3v = _settings_card(None, "What happens to a finished message (copy it automatically, send it with the Space bar, or do "
+                                       "nothing) is chosen with the three buttons under 'My message' on the Talk screen. When I copy a "
+                                       "message I paste it into the window you have open after a 3 second countdown - so click your "
+                                       "chat box during the countdown. 'Add how sure I was and how fast' (same place) adds a short note to the "
+                                       "message that everyone in the meeting can see.")
         self.learn_sw = Switch(bool(self.settings.get("learn_corrections", True)))
         self.learn_sw.toggled.connect(self._on_learn_setting)
+        c3v.addWidget(_divider())
         c3v.addWidget(_row("Learn from my corrections",
                            "When I am not sure and you tap the right word, I remember how you signed it. "
                            "It stays private on this computer. See them in My signs, under each sign.", self.learn_sw))
         self.use_model_sw = Switch(bool(self.settings.get("use_model", False)))
         self.use_model_sw.toggled.connect(self._on_use_model)
+        c3v.addWidget(_divider())
         c3v.addWidget(_row("Use the built-in dictionary model (experimental)",
                            "Lets me also guess signs from the built-in dictionary. It was learned from one person, "
                            "so it often guesses wrong with your webcam. Your own signs work best.", self.use_model_sw))
         self.tech_sw = Switch(bool(self.settings.get("tech", False)))
         self.tech_sw.toggled.connect(self.set_tech)
+        c3v.addWidget(_divider())
         c3v.addWidget(_row("Show technical details", "Adds a small panel with speed and accuracy numbers to the Talk screen.",
                            self.tech_sw))
         v.addWidget(c3)
 
         # recognition speed
-        cc = card(); ccv = QVBoxLayout(cc); ccv.setContentsMargins(18, 14, 18, 14); ccv.setSpacing(8)
-        ccv.addWidget(heading("Recognition speed", 19))
+        cc, ccv = _settings_card("Recognition speed")
         self.match_cores = max(1, os.cpu_count() or 1)
         self.multi_core_sw = Switch(bool(self.settings.get("multi_core", True)))
         self.multi_core_sw.toggled.connect(self._on_multi_core)
         ccv.addWidget(_row("Use several CPU cores while I sign",
                            "This speeds up matching when many signs are switched on. Turn it off to use one core.",
                            self.multi_core_sw))
-        self.match_cores_box = QComboBox(); self.match_cores_box.setMinimumHeight(42)
+        self.match_cores_box = QComboBox(); self.match_cores_box.setMinimumHeight(theme.CONTROL["md"])
         self.match_cores_box.addItem("Automatic (recommended)", None)
         for n in range(1, self.match_cores + 1):
             self.match_cores_box.addItem(f"{n} core" if n == 1 else f"{n} cores", n)
@@ -595,26 +866,27 @@ class MainWindow(QMainWindow):
         self.match_cores_box.setCurrentIndex(max(0, self.match_cores_box.findData(saved_cores)))
         self.match_cores_box.currentIndexChanged.connect(self._on_matching_cores)
         self.match_cores_box.setEnabled(self.multi_core_sw.isChecked())
-        ccv.addWidget(plain_label(f"This computer can use {self.match_cores} logical CPU cores.", style=MUTED_CSS))
+        ccv.addWidget(_divider())
+        ccv.addWidget(_section_label(f"This computer can use {self.match_cores} logical CPU cores."))
         ccv.addWidget(self.match_cores_box)
         ccv.addWidget(hint("Automatic uses fewer cores for a small sign library and more for a large one, while leaving room for the camera. "
-                           "Choose a number to set a maximum for sign recognition.", 14))
+                           "Choose a number to set a maximum for sign recognition.", theme.FONT["body"]))
         v.addWidget(cc)
 
         # finger numbers
-        cf = card(); cfv = QVBoxLayout(cf); cfv.setContentsMargins(18, 14, 18, 14); cfv.setSpacing(6)
-        cfv.addWidget(heading("Choosing a word with your fingers", 19))
-        cfv.addWidget(hint("When I am not sure which word you signed, hold up the number of the button you want (1 = skip, "
-                           "2 = retry, 3 and up = the suggested words; keep your hand steady for half a second). If it does "
-                           "not work for you, check what I see - or teach me how your fingers look. It only takes about "
-                           "half a minute.", 14))
-        self.finger_note = plain_label("", style=f"font-size:14px;font-weight:bold;color:{theme.MUTED};")
+        cf, cfv = _settings_card("Choosing a word with your fingers",
+                                 "When I am not sure which word you signed, hold up the number of the button you want (1 = skip, "
+                                 "2 = retry, 3 and up = the suggested words; keep your hand steady for half a second). If it does "
+                                 "not work for you, check what I see - or teach me how your fingers look. It only takes about "
+                                 "half a minute.")
+        self.finger_note = plain_label("", wrap=True, style="font-size:{fs_body}px;font-weight:bold;color:{text_muted};")
         cfv.addWidget(self.finger_note)
-        fr_ = QHBoxLayout(); fr_.setSpacing(8)
-        self.b_finger_check = btn("Check what I see", "", 48); self.b_finger_check.clicked.connect(lambda: self.open_finger_dialog(False))
-        self.b_finger_teach = btn("Teach me my fingers", "primary", 48); self.b_finger_teach.clicked.connect(lambda: self.open_finger_dialog(True))
+        fr_ = QHBoxLayout(); fr_.setSpacing(SP[1])
+        self.b_finger_check = btn("Check what I see", "", theme.CONTROL["md"]); self.b_finger_check.clicked.connect(lambda: self.open_finger_dialog(False))
+        self.b_finger_teach = btn("Teach me my fingers", "primary", theme.CONTROL["md"]); self.b_finger_teach.clicked.connect(lambda: self.open_finger_dialog(True))
         fr_.addWidget(self.b_finger_check); fr_.addWidget(self.b_finger_teach); fr_.addStretch(1)
         cfv.addLayout(fr_)
+        cfv.addWidget(_divider())
         self.finger_answers_sw = Switch(bool(self.settings.get("finger_answers", True)))
         self.finger_answers_sw.toggled.connect(self._on_finger_answers)
         cfv.addWidget(_row("Answer questions with my fingers",
@@ -631,12 +903,10 @@ class MainWindow(QMainWindow):
         v.addWidget(self._build_passphrase_card())
 
         # privacy
-        c4 = card(); c4v = QVBoxLayout(c4); c4v.setContentsMargins(18, 14, 18, 14); c4v.setSpacing(6)
-        c4v.addWidget(heading("Your privacy", 19))
-        c4v.addWidget(hint("Your signs are kept only on this computer, locked with encryption. I save only the position of "
-                           "your hands and body - never video or pictures of you.", 15))
-        self.storage_note = plain_label(self.store_error or "Safe storage is working.", wrap=True,
-                                        style=f"font-size:14px;color:{theme.BAD if self.store_error else theme.GOOD};")
+        c4, c4v = _settings_card("Your privacy", "Your signs are kept only on this computer, locked with encryption. I save only the position of "
+                                                 "your hands and body - never video or pictures of you.")
+        self.storage_note = plain_label(self.store_error or "Safe storage is working.", wrap=True, style="")
+        _tone(self.storage_note, "danger_text" if self.store_error else "success_text", "body", True)
         c4v.addWidget(self.storage_note)
         v.addWidget(c4)
 
@@ -647,11 +917,56 @@ class MainWindow(QMainWindow):
         self.thr.setValue(int(round(self.settings.get("threshold", self.cfg.threshold) * 100)))
         self.thr_lbl = plain_label("", style=MUTED_CSS)
         self.thr.valueChanged.connect(self._on_threshold); self._on_threshold(self.thr.value())
-        self.pause = TickBox("Pause sending (messages are only shown, not pasted)"); self.pause.toggled.connect(self._on_pause)
+        self.pause = Switch(False); self.pause.toggled.connect(self._on_pause)
         al.addWidget(plain_label("Exact certainty needed", style=MUTED_CSS)); al.addWidget(self.thr); al.addWidget(self.thr_lbl)
-        al.addWidget(self.pause)
+        al.addWidget(_row("Pause sending (messages are only shown, not pasted)", None, self.pause))
         v.addWidget(self.advanced)
         return sa
+
+    # ------------------------------------------------------------------ appearance (light / dark / system)
+    def _build_appearance_card(self):
+        cd, v = _settings_card("Appearance", "System follows your computer's dark or light setting.")
+        self.appearance_card = cd
+        self.theme_group = QButtonGroup(self); self.theme_btns = {}
+        row = _seg_row((("system", "System", "Use my computer's dark or light setting."), ("light", "Light", "Always light."),
+                        ("dark", "Dark", "Always dark.")), self.theme_group, self.theme_btns, theme.manager.mode,
+                       self.set_theme_mode, max_w=SEG_MAX_W)
+        v.addLayout(row)
+        for mode, b in self.theme_btns.items():
+            b.setAccessibleName(f"Appearance: {mode}")
+        v.addSpacing(SP[0]); v.addWidget(_divider()); v.addSpacing(SP[0])
+        v.addWidget(hint("Puts the camera, panels and sidebar back where they started.", theme.FONT["body"]))
+        self.reset_layout_btn = btn("Reset layout", "", theme.CONTROL["md"])
+        self.reset_layout_btn.clicked.connect(self.reset_layout)
+        v.addWidget(self.reset_layout_btn, 0, Qt.AlignLeft)
+        ref = weakref.ref(self)
+
+        def persist(mode):                                  # the store keeps the choice too (QSettings keeps it when it is read-only)
+            w = ref()
+            if w is not None:
+                w._save_setting("theme", mode)
+        theme.manager.set_persist_hook(persist)
+        theme.manager.changed.connect(self._sync_appearance)
+        # first start with the store but without a QSettings value: the store's saved choice applies
+        try:
+            known = QSettings("Lingestra", "Lingestra").contains(theme.SETTINGS_KEY)
+        except Exception:
+            known = True
+        saved = self.settings.get("theme")
+        if not known and saved in theme.MODES and saved != theme.manager.mode:
+            theme.manager.set_mode(saved, persist=False)
+        self._sync_appearance()
+        return cd
+
+    def set_theme_mode(self, mode):
+        """'system' | 'light' | 'dark' (applied at once, kept in QSettings and in the store)."""
+        theme.manager.set_mode(mode)
+        self._sync_appearance()
+
+    def _sync_appearance(self, *_):
+        """Show the manager's current mode in the Appearance control (it may have changed elsewhere)."""
+        for mode, b in getattr(self, "theme_btns", {}).items():
+            b.setChecked(mode == theme.manager.mode)
 
     # ------------------------------------------------------------------ navigation
     def show_section(self, name):
@@ -664,6 +979,7 @@ class MainWindow(QMainWindow):
             return
         self.pages.setCurrentIndex(0)
         self.panels.setCurrentWidget({"talk": self.talk_panel, "signs": self.lib_tab, "teach": self.new_tab}[name])
+        self.workspace.panels_dock.setWindowTitle(dict((k, t) for k, _i, t in SECTIONS)[name])
         self.talk_strip.setVisible(name == "talk")
         if name == "talk" and self.stage.mode == "playback":
             self.stage.go_live()
@@ -998,13 +1314,19 @@ class MainWindow(QMainWindow):
         """The one line that always says, in plain words, what is happening."""
         texts = {"ready": "Ready - raise your hands to sign", "watching": "Watching...", "working": "..."}
         self.pill_state = kind
-        bg, fg = PILL[kind]
         self.pill.setText(text or texts.get(kind, ""))
-        self.pill.setStyleSheet(f"background:{bg};color:{fg};font-size:24px;font-weight:bold;border-radius:16px;padding:8px 18px;")
+        self._style_pill()
         self.pill_btn.setVisible(tech_btn)
         if kind not in ("got", "notsure"):
             self.dots_box.hide()
         self._control_changed()
+
+    def _style_pill(self):
+        """Status pill: tint + text colour of the current state, from tokens (called again on every theme change)."""
+        bg, fg_light, fg_dark = PILL[self.pill_state]
+        fg = fg_dark if theme.manager.effective == "dark" else fg_light
+        self.pill.setStyleSheet(theme.fmt("background:{%s};color:{%s};border:1px solid {%s@35};font-size:{fs_h2}px;"
+                                          "font-weight:bold;border-radius:{radius_lg}px;padding:8px 16px;" % (bg, fg, fg)))
 
     def _pill_back(self):
         if self.clarify.isVisible() or self.pill_state == "error":
@@ -1015,7 +1337,7 @@ class MainWindow(QMainWindow):
         c = float(conf or 0)
         thr = self.thr.value() / 100
         lvl = 3 if c >= max(0.9, thr) else 2 if c >= thr else 1
-        self.dots.set_level(lvl, color or (theme.GOOD if lvl >= 2 else theme.WARN)); self.dots_box.show()
+        self.dots.set_level(lvl, color or ("success" if lvl >= 2 else "warning")); self.dots_box.show()
         self.sure_word.setText({3: "Very sure", 2: "Sure", 1: "Not very sure"}[lvl])
         self.dots.setToolTip("How sure I am")
 
@@ -1045,11 +1367,11 @@ class MainWindow(QMainWindow):
         text = " ".join(self.words)
         if text:
             self.caption.setText(text); auto_direction(self.caption, text)
-            self.caption.setStyleSheet(f"font-size:36px;font-weight:bold;color:{theme.TEXT};")
+            theme.style(self.caption, "font-size:32px;font-weight:bold;color:{text};")
         else:
             self.caption.setText("Your message will appear here as you sign.")
             self.caption.setLayoutDirection(Qt.LeftToRight)
-            self.caption.setStyleSheet("font-size:28px;font-weight:bold;color:#94a3b8;")
+            theme.style(self.caption, "font-size:{fs_h2}px;font-weight:600;color:{text_faint};")
         has = bool(self.words)
         for b in (self.b_send, self.b_undo, self.b_clear):
             b.setEnabled(has)
@@ -1238,7 +1560,7 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "cam_status"):
             return
         text = "Waiting for the browser camera..." if self._browser_mode_on() else "Starting the camera..."
-        self.cam_status.setText(text); self.cam_status.setStyleSheet(f"font-size:15px;color:{theme.MUTED};")
+        self.cam_status.setText(text); _tone(self.cam_status, "text_muted", "body_lg")
 
     def _sync_cam_timer(self):
         if self._browser_mode_on() and self.worker is not None:
@@ -1254,9 +1576,8 @@ class MainWindow(QMainWindow):
             return
         text, st = self._browser_status()
         if self.cam_status.text() != text:
-            color = {"working": theme.GOOD, "stopped": theme.BAD}.get(st, theme.MUTED)
-            weight = "font-weight:bold;" if st != "waiting" else ""
-            self.cam_status.setText(text); self.cam_status.setStyleSheet(f"font-size:15px;{weight}color:{color};")
+            color = {"working": "success_text", "stopped": "danger_text"}.get(st, "text_muted")
+            self.cam_status.setText(text); _tone(self.cam_status, color, "body_lg", st != "waiting")
         now = self.browser_camera_streaming()
         if now != self._stream_was:
             self._stream_was = now
@@ -1264,64 +1585,65 @@ class MainWindow(QMainWindow):
 
     def _build_control_card(self):
         from ..control.protocol import DEFAULT_PORT
-        cb = card(); v = QVBoxLayout(cb); v.setContentsMargins(18, 14, 18, 14); v.setSpacing(8)
-        v.addWidget(heading("Browser connection", 19))
+        cb, v = _settings_card("Browser connection")
         self.control_sw = Switch(False)
         self.control_sw.toggled.connect(self.set_control_enabled)
         v.addWidget(_row("Allow a browser extension to connect",
                          "Lets the Lingestra extension in a browser on THIS computer receive your messages and send "
                          "simple commands. Nothing outside this computer can connect. Off unless you turn it on.",
                          self.control_sw))
-        self.preview_cb = TickBox("Allow the browser panel to show my camera")
+        v.addWidget(_divider())
+        self.preview_cb = Switch(self.allow_preview)
         self.preview_cb.setFocusPolicy(Qt.NoFocus)        # the Space key must never toggle it by accident
-        self.preview_cb.setChecked(self.allow_preview)
         self.preview_cb.toggled.connect(self.set_allow_preview)
-        v.addWidget(self.preview_cb)
-        v.addWidget(hint("The picture only goes to the extension on this computer, is never saved, and is shown "
-                         "only while you switch it on in the panel.", 13))
-        self.browser_cam_cb = TickBox("Let the browser provide the camera")
+        v.addWidget(_row("Allow the browser panel to show my camera",
+                         "The picture only goes to the extension on this computer, is never saved, and is shown "
+                         "only while you switch it on in the panel.", self.preview_cb))
+        self.browser_cam_cb = Switch(self.allow_browser_camera)
         self.browser_cam_cb.setFocusPolicy(Qt.NoFocus)    # the Space key must never toggle it by accident
-        self.browser_cam_cb.setChecked(self.allow_browser_camera)
         self.browser_cam_cb.toggled.connect(self.set_allow_browser_camera)
-        v.addWidget(self.browser_cam_cb)
-        v.addWidget(hint("Lingestra stops using your webcam and receives the picture from your browser instead, so "
-                         "Google Meet can use the camera too. Needs the Lingestra panel open on your call page.", 13))
-        self.control_port_lbl = hint(f"Port {self._control_port() or DEFAULT_PORT} (this computer only)", 13)
+        v.addWidget(_divider())
+        v.addWidget(_row("Let the browser provide the camera",
+                         "Lingestra stops using your webcam and receives the picture from your browser instead, so "
+                         "Google Meet can use the camera too. Needs the Lingestra panel open on your call page.",
+                         self.browser_cam_cb))
+        v.addWidget(_divider())
+        self.control_port_lbl = hint(f"Port {self._control_port() or DEFAULT_PORT} (this computer only)", theme.FONT["body"])
         v.addWidget(self.control_port_lbl)
-        self.control_status = plain_label("Not connected", style="font-size:16px;font-weight:bold;")
+        self.control_status = plain_label("Not connected", style="")
+        _tone(self.control_status, "text_muted", "body_lg", True)
         v.addWidget(self.control_status)
-        self.control_target_lbl = hint("", 13); v.addWidget(self.control_target_lbl)
+        self.control_target_lbl = hint("", theme.FONT["body"]); v.addWidget(self.control_target_lbl)
         self.control_code_row = QWidget(); cr = QHBoxLayout(self.control_code_row)
-        cr.setContentsMargins(0, 0, 0, 0); cr.setSpacing(12)
-        self.control_code_lbl = plain_label("", wrap=True, style="font-size:26px;font-weight:bold;")
-        self.b_new_code = btn("New code", "", 46); self.b_new_code.clicked.connect(self.new_pairing_code)
+        cr.setContentsMargins(0, 0, 0, 0); cr.setSpacing(SP[2])
+        self.control_code_lbl = plain_label("", wrap=True, style="font-size:{fs_h1}px;font-weight:bold;color:{text};")
+        self.b_new_code = btn("New code", "", theme.CONTROL["md"]); self.b_new_code.clicked.connect(self.new_pairing_code)
         cr.addWidget(self.control_code_lbl, 1); cr.addWidget(self.b_new_code)
         v.addWidget(self.control_code_row)
         self.control_code_hint = hint("To connect a browser: open the Lingestra extension, choose Pair and type this code. "
-                                      "It works once and for 5 minutes.", 13)
+                                      "It works once and for 5 minutes.", theme.FONT["body"])
         v.addWidget(self.control_code_hint)
-        self.b_forget = btn("Forget all browsers", "danger", 46); self.b_forget.clicked.connect(self.forget_browsers)
+        self.b_forget = btn("Forget all browsers", "danger", theme.CONTROL["md"]); self.b_forget.clicked.connect(self.forget_browsers)
         v.addWidget(self.b_forget, 0, Qt.AlignLeft)
         self._update_control_ui()
         return cb
 
     # ------------------------------------------------------------------ optional app passphrase
     def _build_passphrase_card(self):
-        cb = card(); v = QVBoxLayout(cb); v.setContentsMargins(18, 14, 18, 14); v.setSpacing(8)
-        v.addWidget(heading("Protect my signs with a passphrase", 19))
-        self.pass_state = plain_label("", wrap=True, style="font-size:16px;font-weight:bold;")
+        cb, v = _settings_card("Protect my signs with a passphrase",
+                               "Off by default: your signs open when you start Lingestra. With a passphrase on, you type it at "
+                               "every start and your signs stay locked without it. There is no way to recover your signs if "
+                               "you forget it.")
+        self.pass_state = plain_label("", wrap=True, style="")
         v.addWidget(self.pass_state)
-        v.addWidget(hint("Off by default: your signs open when you start Lingestra. With a passphrase on, you type it at "
-                         "every start and your signs stay locked without it. There is no way to recover your signs if "
-                         "you forget it.", 13))
-        row = QHBoxLayout(); row.setSpacing(8)
-        self.b_pass_set = btn("Set passphrase...", "primary", 46); self.b_pass_set.clicked.connect(self.on_set_passphrase)
-        self.b_pass_change = btn("Change...", "", 46); self.b_pass_change.clicked.connect(self.on_change_passphrase)
-        self.b_pass_off = btn("Turn off...", "danger", 46); self.b_pass_off.clicked.connect(self.on_turn_off_passphrase)
+        row = QHBoxLayout(); row.setSpacing(SP[1])
+        self.b_pass_set = btn("Set passphrase...", "primary", theme.CONTROL["md"]); self.b_pass_set.clicked.connect(self.on_set_passphrase)
+        self.b_pass_change = btn("Change...", "", theme.CONTROL["md"]); self.b_pass_change.clicked.connect(self.on_change_passphrase)
+        self.b_pass_off = btn("Turn off...", "danger", theme.CONTROL["md"]); self.b_pass_off.clicked.connect(self.on_turn_off_passphrase)
         for b in (self.b_pass_set, self.b_pass_change, self.b_pass_off):
             row.addWidget(b)
         row.addStretch(1); v.addLayout(row)
-        self.pass_note = plain_label("", wrap=True, style="font-size:14px;")
+        self.pass_note = plain_label("", wrap=True, style="")
         self.pass_note.setVisible(False); v.addWidget(self.pass_note)
         self._rekey = None; self._rekey_dlg = None; self._rekey_kind = ""
         self._update_passphrase_ui()
@@ -1340,13 +1662,13 @@ class MainWindow(QMainWindow):
             return
         state = self.passphrase_state()
         if state == "passphrase":
-            text, color = "On: your signs are locked with a passphrase", theme.GOOD
+            text, color = "On: your signs are locked with a passphrase", "success_text"
         elif state == "none":
-            text, color = "Off: your signs open without a passphrase", theme.MUTED
+            text, color = "Off: your signs open without a passphrase", "text_muted"
         else:
-            text, color = "Not available: your signs are not open right now", theme.MUTED
+            text, color = "Not available: your signs are not open right now", "text_muted"
         self.pass_state.setText(text)
-        self.pass_state.setStyleSheet(f"font-size:16px;font-weight:bold;color:{color};")
+        _tone(self.pass_state, color, "body_lg", True)
         idle = not self.store_busy
         self.b_pass_set.setEnabled(idle and state == "none")
         self.b_pass_change.setEnabled(idle and state == "passphrase")
@@ -1354,7 +1676,7 @@ class MainWindow(QMainWindow):
 
     def _pass_say(self, text, err=False):
         self.pass_note.setText(text); self.pass_note.setVisible(bool(text))
-        self.pass_note.setStyleSheet(f"font-size:14px;font-weight:bold;color:{theme.BAD if err else theme.GOOD};")
+        _tone(self.pass_note, "danger_text" if err else "success_text", "body", True)
 
     def _prompt_passphrase(self, kind):
         """kind: 'set' | 'change' | 'off'. Returns (new, old) typed by the user, or None when cancelled.
@@ -1512,11 +1834,10 @@ class MainWindow(QMainWindow):
         names = {"chrome": "Chrome", "edge": "Edge", "brave": "Brave", "firefox": "Firefox"}
         if self.control.is_connected():
             self.control_status.setText("Connected to " + names.get(self.control.browser(), "a browser"))
-            self.control_status.setStyleSheet(f"font-size:16px;font-weight:bold;color:{theme.GOOD};")
+            _tone(self.control_status, "success_text", "body_lg", True)
         else:
             self.control_status.setText(self._control_error or "Not connected")
-            self.control_status.setStyleSheet(f"font-size:16px;font-weight:bold;"
-                                              f"color:{theme.BAD if self._control_error else theme.MUTED};")
+            _tone(self.control_status, "danger_text" if self._control_error else "text_muted", "body_lg", True)
         t = self.session.target if getattr(self, "session", None) is not None else {}
         if self.control.is_connected() and t.get("kind", "none") != "none":
             site = "" if t.get("site_enabled") else " (not enabled for this site in the extension)"
@@ -1614,6 +1935,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, e):
         if self.store_busy:                                   # never interrupt a re-key
             e.ignore(); return
+        self._layout_save.cancel(); self._save_layout()
         self.stop_worker()
         self._code_timer.stop(); self.control.stop()
         super().closeEvent(e)
@@ -1670,7 +1992,7 @@ class MainWindow(QMainWindow):
             else:
                 self.cam_status.setText("Camera working." if self._dev_source is None
                                         else "Playing your chosen recording.")
-                self.cam_status.setStyleSheet(f"font-size:15px;font-weight:bold;color:{theme.GOOD};")
+                _tone(self.cam_status, "success_text", "body_lg", True)
         if frame is not None and getattr(frame, "shape", None) is not None and frame.shape[0]:
             self._aspect = frame.shape[1] / frame.shape[0]
         if self._finger_dlg is not None and self._finger_dlg.isVisible():
@@ -1733,7 +2055,7 @@ class MainWindow(QMainWindow):
                     h = self._hole
                     QTimer.singleShot(10500, lambda h=h: self._expire_hole(h))
                 self.set_pill("notsure", "Not sure - did you mean " + " or ".join(names) + "?")
-                self._set_dots(0, theme.WARN); self.dots.set_level(1, theme.WARN)
+                self._set_dots(0, "warning"); self.dots.set_level(1, "warning")
                 self.conf_lbl.setText(f"{e.confidence:.0%}")
             elif e.kind == "skip":
                 # answered '1' with the fingers: this sign is dropped, carry on with the next one
@@ -1779,8 +2101,7 @@ class MainWindow(QMainWindow):
         self.last_meta.setText(self.last_meta_text); self.last_meta.setVisible(bool(self.last_meta_text))
         mark = "..." if ok is None else ("\u2713" if ok else "\u2717")
         self.last_status.setText(f"{mark}  {status}")
-        color = theme.MUTED if ok is None else theme.GOOD if ok else theme.WARN
-        self.last_status.setStyleSheet(f"font-size:16px;font-weight:bold;color:{color};")
+        _tone(self.last_status, "text_muted" if ok is None else "success_text" if ok else "warning_text", "body_lg", True)
         self.last_status.setToolTip("<p>" + html.escape(detail or "") + "</p>" if detail else "")
 
     def on_sent(self, text, ok, detail):
@@ -1822,9 +2143,9 @@ class MainWindow(QMainWindow):
             self.session.stop_preview()
         self.cam_status.setText("No camera found - plug it in, then press Restart camera." if "camera" in text
                                 else "Something stopped working - press Restart camera.")
-        self.cam_status.setStyleSheet(f"font-size:15px;font-weight:bold;color:{theme.BAD};")
+        _tone(self.cam_status, "danger_text", "body_lg", True)
         self.set_pill("error", text)
-        self.status.setText(msg); self.status.setStyleSheet(f"color:{theme.BAD};font-size:14px;")
+        self.status.setText(msg); _tone(self.status, "danger_text")
         self.status.setVisible(bool(self.settings.get("tech", False)))
 
     def _expire_hole(self, h):
@@ -1858,7 +2179,7 @@ class MainWindow(QMainWindow):
 
     def _say(self, text):
         """One quiet line of feedback under the camera."""
-        self.status.setText(text); self.status.setStyleSheet(f"color:{theme.MUTED};font-size:14px;")
+        self.status.setText(text); _tone(self.status, "text_muted")
         self.status.setVisible(bool(text))
 
     # ------------------------------------------------------------------ playback in the main view
@@ -1971,15 +2292,20 @@ class MainWindow(QMainWindow):
         self._capture["sid"] = getattr(w, "capture_gen", None)
         self.new_tab.say("")
 
+    @staticmethod
+    def _on_stage(kind):
+        """Colour of the big word on the stage overlay (always dark): the DARK theme's token, in both themes."""
+        return theme.PALETTES["dark"][STAGE_WORD[kind]]
+
     def _on_capture_state(self, st):
         if self._capture is None or self.stage.mode != "capture":
             return
         if st.state == "countdown":
-            self.stage.set_overlay(str(max(1, math.ceil(st.seconds_left))), "Get ready...", "#fde047")
+            self.stage.set_overlay(str(max(1, math.ceil(st.seconds_left))), "Get ready...", self._on_stage("get_ready"))
         elif st.state == "waiting":
-            self.stage.set_overlay("Sign now", "Raise your hands and sign", "#86efac", compact=True)
+            self.stage.set_overlay("Sign now", "Raise your hands and sign", self._on_stage("go"), compact=True)
         elif st.state == "recording":
-            self.stage.set_overlay("Recording", "Lower your hands when you finish", "#fca5a5", compact=True)
+            self.stage.set_overlay("Recording", "Lower your hands when you finish", self._on_stage("recording"), compact=True)
 
     def _on_capture_result(self, st, fps, sid=None):
         if self._capture is None or self.stage.mode != "capture":
@@ -2002,7 +2328,7 @@ class MainWindow(QMainWindow):
             self.stage.show_review(anim, title, self._capture["name"], need_name=(mode == "new"),
                                    subtitle="Watch it repeat. Does it look like your sign?")
         else:
-            self.stage.set_overlay("Oops", st.message or "That did not work. Please try again.", "#fca5a5", retry=True)
+            self.stage.set_overlay("Oops", st.message or "That did not work. Please try again.", self._on_stage("oops"), retry=True)
 
     def _capture_retake(self):
         if self._capture is not None and self.worker is not None:

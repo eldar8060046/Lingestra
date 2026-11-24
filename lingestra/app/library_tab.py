@@ -10,8 +10,8 @@ import re
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QRect, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QGuiApplication, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QComboBox, QDialog, QFileDialog, QHBoxLayout,
                                QFrame, QBoxLayout, QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem, QMenu, QMessageBox,
                                QPlainTextEdit, QPushButton, QScrollArea, QSplitter, QSplitterHandle, QStyle, QStyledItemDelegate,
@@ -20,22 +20,29 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QC
 from ..library import LibraryError, norm_text
 from ..taxonomy import LANG_ESL
 from . import category_picker as cp
+from . import layout_state as ls
 from . import package_dialogs as pd
 from . import theme
 from .recordings_panel import RecordingsPanel
-from .widgets import (Collapsible, Switch, TickBox, auto_direction, btn, card, frame_pixmap, heading, hint, plain_label)
+from .widgets import (Collapsible, Switch, TickBox, auto_direction, card, frame_pixmap, heading, hint, plain_label)
 
 ROOT = Path(__file__).resolve().parents[2]
-CELL = QSize(142, 138)
+CELL = QSize(144, 150)                # one card in the signs grid (thumbnail + up to two lines of word)
 THUMB = QSize(124, 90)
+LIST_PAD = 14                         # the list's frame + padding around its two rows of cards
+CARD_PAD = 4                          # space between the cell edge and the card (the word gets up to two lines)
 ROLE_ID, ROLE_FLAGS = Qt.UserRole, Qt.UserRole + 1
 GOAL_EXAMPLES = 3
-MUTED = f"color:{theme.MUTED};font-size:14px;"
+MUTED = "color:{text_muted};font-size:{fs_body}px;"          # a style TEMPLATE: tokens follow the theme
+CAPTION = "color:{text_muted};font-size:{fs_caption}px;"
+TREE_W = 300                          # default width of the category card beside the list (the user can drag it)
+TREE_MIN, TREE_MAX = 260, 560         # how narrow / wide the user can drag it
+WIDE_MIN = 800                        # the tab is at least this wide: categories on the left, else above the list
 BULK_CONFIRM = 100                    # switching on more than this many signs at once asks first
 UNDO_MS = 30000
 SPLIT_KEY = "my_signs_split"          # saved setting: share of the height given to the signs list
 SPLIT_DEFAULT = 0.6
-HANDLE_H = 22
+HANDLE_H = 20
 ALL_CATS = "All categories"
 CHIPS = (("mine", "Recorded by me"), ("inuse", "Switched on"), ("all", "All dictionary"))
 
@@ -62,60 +69,92 @@ def examples_text(e):
     return txt + (" - add more to improve recognition" if my_examples(e) < GOAL_EXAMPLES else "")
 
 
+def _px_font(base, px, bold=False):
+    f = QFont(base); f.setPixelSize(px); f.setBold(bold)
+    return f
+
+
+def wrap_two_lines(fm, text, width):
+    """Split `text` over at most two lines for `width` px: the first line takes whole words, the second is elided.
+    A text that fits (or has no space to break at) stays on one (elided) line."""
+    if fm.horizontalAdvance(text) <= width:
+        return [text]
+    words = text.split()
+    first = ""
+    for i, w in enumerate(words):
+        cand = (first + " " + w).strip()
+        if fm.horizontalAdvance(cand) > width:
+            break
+        first = cand
+    else:
+        return [text]
+    if not first:                                         # the first word alone is too wide
+        return [fm.elidedText(text, Qt.ElideRight, width)]
+    rest = " ".join(words[len(first.split()):])
+    return [first, fm.elidedText(rest, Qt.ElideRight, width)]
+
+
 class SignDelegate(QStyledItemDelegate):
-    """Card = rounded skeleton icon with small badges, the word (elided) underneath."""
+    """Card = rounded skeleton icon with small badges, the word (up to two lines, elided) underneath.
+    Every colour is read from the theme at paint time, so a theme switch only needs a repaint."""
 
     def sizeHint(self, option, index):
         return CELL
 
     def paint(self, p, option, index):
         flags = index.data(ROLE_FLAGS) or {}
+        F = theme.FONT
         p.save(); p.setRenderHint(QPainter.Antialiasing)
-        r = option.rect.adjusted(4, 4, -4, -4)
+        r = option.rect.adjusted(CARD_PAD, CARD_PAD, -CARD_PAD, -CARD_PAD)
         sel = bool(option.state & QStyle.State_Selected)
+        over = bool(option.state & QStyle.State_MouseOver)
         if flags.get("hidden"):
             p.setOpacity(0.5)
-        p.setBrush(QColor("#eff6ff") if sel else QColor("#ffffff"))
-        p.setPen(QPen(QColor(theme.PRIMARY) if sel else QColor(theme.LINE), 3 if sel else 1))
-        p.drawRoundedRect(r, 14, 14)
+        rad = theme.RADIUS["lg"]
+        if sel:
+            p.setBrush(theme.qc("primary_tint")); p.setPen(QPen(theme.qc("primary"), 2))
+            box = QRectF(r).adjusted(1, 1, -1, -1)
+        else:
+            focus = bool(option.state & QStyle.State_HasFocus)
+            p.setBrush(theme.qc("surface_hover" if over else "surface"))
+            p.setPen(QPen(theme.qc("focus_ring" if focus else "border_strong" if over else "border"), 2 if focus else 1))
+            box = QRectF(r).adjusted(1, 1, -1, -1) if focus else QRectF(r).adjusted(.5, .5, -.5, -.5)
+        p.drawRoundedRect(box, rad, rad)
         tr = QRect(r.x() + (r.width() - THUMB.width()) // 2, r.y() + 6, THUMB.width(), THUMB.height())
         pm = index.data(Qt.DecorationRole)
-        path = QPainterPath(); path.addRoundedRect(QRectF(tr), 10, 10)
+        path = QPainterPath(); path.addRoundedRect(QRectF(tr), theme.RADIUS["md"], theme.RADIUS["md"])
         p.save(); p.setClipPath(path)
         if isinstance(pm, QPixmap):
             p.drawPixmap(tr, pm)
         else:
-            p.fillRect(tr, QColor(theme.SCREEN))
+            p.fillRect(tr, theme.qc("stage_bg"))
         p.restore()
-        y, f = tr.y() + 4, QFont(option.font); f.setPixelSize(12); f.setBold(True)
+        # badges (top left of the picture)
+        y, f = tr.y() + 4, _px_font(option.font, F["caption"], True)
         p.setFont(f); fm = QFontMetrics(f)
         n_mine = int(flags.get("mine") or 0)               # how many recordings of mine this sign has
-        for key, text, col in (("active", "On", theme.GOOD), ("mine", f"Mine {n_mine}" if n_mine > 1 else "Mine", "#7c3aed")):
+        for key, text, col in (("active", "On", "success"), ("mine", f"Mine {n_mine}" if n_mine > 1 else "Mine", "badge_mine")):
             if flags.get(key):
-                w = fm.horizontalAdvance(text) + 12
-                p.setPen(Qt.NoPen); p.setBrush(QColor(col)); p.drawRoundedRect(QRect(tr.x() + 4, y, w, 17), 8, 8)
-                p.setPen(QColor("#ffffff")); p.drawText(QRect(tr.x() + 4, y, w, 17), Qt.AlignCenter, text)
-                y += 20
-        f2 = QFont(option.font); f2.setPixelSize(16); f2.setBold(True); p.setFont(f2)
-        fm2 = QFontMetrics(f2)
+                w, h = fm.horizontalAdvance(text) + 14, 18
+                p.setPen(Qt.NoPen); p.setBrush(theme.qc(col)); p.drawRoundedRect(QRect(tr.x() + 4, y, w, h), h / 2, h / 2)
+                p.setPen(theme.qc("on_primary")); p.drawText(QRect(tr.x() + 4, y, w, h), Qt.AlignCenter, text)
+                y += h + 3
+        # the word: one or two lines, centred in the space under the picture
+        f2 = _px_font(option.font, F["body"], True); fm2 = QFontMetrics(f2)
+        f3 = _px_font(option.font, F["caption"]); fm3 = QFontMetrics(f3)
         full = str(index.data(Qt.DisplayRole) or "")
         suffix = str(flags.get("suffix") or "")
-        if suffix and full.endswith(suffix):              # 'Brown' + a small, muted '(variant 2 of 3)'
-            f3 = QFont(option.font); f3.setPixelSize(11); fm3 = QFontMetrics(f3)
-            sw = min(fm3.horizontalAdvance(" " + suffix), (r.width() - 10) * 6 // 10)
-            word = fm2.elidedText(full[:-len(suffix)].rstrip(), Qt.ElideRight, r.width() - 10 - sw)
-            x0 = r.x() + 5 + max((r.width() - 10 - fm2.horizontalAdvance(word) - sw) // 2, 0)
-            row = QRect(x0, tr.bottom() + 5, r.width() - 10, 26)
-            p.setPen(QColor(theme.TEXT)); p.drawText(row, Qt.AlignLeft | Qt.AlignVCenter | Qt.TextSingleLine, word)
-            p.setFont(f3); p.setPen(QColor(theme.MUTED))
-            row.setLeft(x0 + fm2.horizontalAdvance(word))
-            p.drawText(row, Qt.AlignLeft | Qt.AlignVCenter | Qt.TextSingleLine,
-                       fm3.elidedText(" " + suffix, Qt.ElideRight, sw))
-            p.restore()
-            return
-        txt = fm2.elidedText(full, Qt.ElideRight, r.width() - 10)
-        p.setPen(QColor(theme.TEXT))
-        p.drawText(QRect(r.x() + 5, tr.bottom() + 5, r.width() - 10, 26), Qt.AlignHCenter | Qt.AlignVCenter | Qt.TextSingleLine, txt)
+        avail = r.width() - 12
+        if suffix and full.endswith(suffix):              # 'Brown' + a small, muted '(variant 2 of 3)' underneath
+            lines = [(fm2.elidedText(full[:-len(suffix)].rstrip(), Qt.ElideRight, avail), f2, "text", fm2.height()),
+                     (fm3.elidedText(suffix, Qt.ElideRight, avail), f3, "text_muted", fm3.height())]
+        else:
+            lines = [(t, f2, "text", fm2.height()) for t in wrap_two_lines(fm2, full, avail)]
+        top = tr.bottom() + 1 + max((r.bottom() - 5 - tr.bottom() - sum(l[3] for l in lines)) // 2, 4)
+        for txt, font, col, h in lines:
+            p.setFont(font); p.setPen(theme.qc(col))
+            p.drawText(QRect(r.x() + 6, top, avail, h), Qt.AlignHCenter | Qt.AlignVCenter | Qt.TextSingleLine, txt)
+            top += h
         p.restore()
 
 
@@ -128,6 +167,7 @@ class GripHandle(QSplitterHandle):
         self.setCursor(Qt.SplitVCursor); self.setMouseTracking(True)
         self.setToolTip("Drag to make the signs list taller or shorter\n(double-click to put it back)")
         self.setAccessibleName("Drag to make the signs list taller or shorter")
+        theme.bind(self, lambda w: w.update())
 
     def enterEvent(self, e):
         self.hover = True; self.update(); super().enterEvent(e)
@@ -144,15 +184,16 @@ class GripHandle(QSplitterHandle):
 
     def paintEvent(self, _e):
         p = QPainter(self); p.setRenderHint(QPainter.Antialiasing)
-        r = self.rect().adjusted(0, 3, 0, -3)
-        p.setPen(QPen(QColor("#c3ccdb"), 1))
         down = bool(self.hover or (QApplication.mouseButtons() & Qt.LeftButton and self.underMouse()))
-        p.setBrush(QColor("#bfdbfe") if down else QColor("#dde3ee"))
-        p.drawRoundedRect(r, 7, 7)
-        p.setPen(Qt.NoPen); p.setBrush(QColor(theme.PRIMARY) if down else QColor("#64748b"))
+        r = QRectF(self.rect()).adjusted(.5, 4.5, -.5, -4.5)
+        p.setPen(QPen(theme.qc("primary" if down else "border_strong"), 1))
+        p.setBrush(theme.qc("primary_tint" if down else "handle"))
+        p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
+        p.setPen(Qt.NoPen); p.setBrush(theme.qc("primary" if down else "text_muted"))
         cx, cy = r.center().x(), r.center().y()
-        for dx in (-14, 0, 14):
-            p.drawEllipse(QRectF(cx + dx - 3, cy - 3, 6, 6))
+        for dx in (-12, 0, 12):
+            p.drawEllipse(QRectF(cx + dx - 2.5, cy - 2.5, 5, 5))
+        p.end()
 
 
 class GripSplitter(QSplitter):
@@ -238,15 +279,16 @@ class AdaptiveRow(QWidget):
     def __init__(self, label, buttons, parent=None):
         super().__init__(parent)
         self.label, self.buttons = label, buttons
-        self.box = QBoxLayout(QBoxLayout.LeftToRight, self); self.box.setContentsMargins(0, 0, 0, 0); self.box.setSpacing(8)
+        S = theme.SPACE
+        self.box = QBoxLayout(QBoxLayout.LeftToRight, self); self.box.setContentsMargins(0, 0, 0, 0); self.box.setSpacing(S[1])
         self.box.addWidget(label, 1)
-        self.btns = QWidget(); bl = QHBoxLayout(self.btns); bl.setContentsMargins(0, 0, 0, 0); bl.setSpacing(8)
+        self.btns = QWidget(); bl = QHBoxLayout(self.btns); bl.setContentsMargins(0, 0, 0, 0); bl.setSpacing(S[1])
         for b in buttons:
-            b.setStyleSheet("padding:2px 10px;"); bl.addWidget(b)
+            bl.addWidget(b)
         self.box.addWidget(self.btns)
 
     def resizeEvent(self, e):
-        need = self.label.sizeHint().width() + self.btns.sizeHint().width() + 16
+        need = self.label.sizeHint().width() + self.btns.sizeHint().width() + 2 * theme.SPACE[1]
         d = QBoxLayout.LeftToRight if self.width() >= need else QBoxLayout.TopToBottom
         if self.box.direction() != d:
             self.box.setDirection(d)
@@ -332,72 +374,85 @@ class LibraryTab(QWidget):
 
     # ------------------------------------------------------------------ construction
     def _build(self):
+        S, CH = theme.SPACE, theme.CONTROL
         outer = QVBoxLayout(self); outer.setContentsMargins(0, 0, 0, 0)
         # the whole screen scrolls when the window is very small, so nothing is ever cut off
         self.page_scroll = PageScroll()
         body = QWidget(); body.setObjectName("page"); self.body = body
         self.page_scroll.setWidget(body); outer.addWidget(self.page_scroll)
-        v = QVBoxLayout(body); v.setContentsMargins(0, 0, 0, 0); v.setSpacing(8)
-        v.addWidget(heading("My signs", 24))
-        v.addWidget(hint("Tap a sign to watch it, then switch it on to use it."))
-        self.search = QLineEdit(); self.search.setClearButtonEnabled(True); self.search.setMinimumHeight(40)
-        self.search.setPlaceholderText("Search for a word, in English or Arabic (for example: mother, أم)")
-        self.search.setStyleSheet("font-size:17px;")
+        v = QVBoxLayout(body); v.setContentsMargins(0, 0, S[1], 0); v.setSpacing(S[1])
+        title = QVBoxLayout(); title.setSpacing(S[0] // 2)
+        title.addWidget(heading("My signs", theme.FONT["h1"]))
+        title.addWidget(hint("Tap a sign to watch it, then switch it on to use it."))
+        v.addLayout(title)
+        self.search = QLineEdit(); self.search.setClearButtonEnabled(True); self.search.setMinimumHeight(CH["md"])
+        ph = "Search for a word, in English or Arabic (for example: mother, أم)"
+        self.search.setPlaceholderText(ph); self.search.setToolTip(ph)          # (the tooltip shows it in full on a narrow screen)
         self.search.textChanged.connect(self._on_search_text)
         self.search.returnPressed.connect(self.on_enter)
         v.addWidget(self.search)
 
-        fl = QHBoxLayout(); fl.setSpacing(8)
+        fl = QHBoxLayout(); fl.setSpacing(S[1])
         self.chip_group = QButtonGroup(self); self.chip_group.setExclusive(True); self.chips = {}
         for key, text in CHIPS:
-            b = btn(text, "chip", 34); b.setCheckable(True); b.setMinimumWidth(b.fontMetrics().horizontalAdvance(text) + 40)
+            b = cp.sized_btn(text, "chip", CH["sm"]); b.setCheckable(True); b.setMinimumWidth(b.fontMetrics().horizontalAdvance(text) + 2 * S[3])
             self.chip_group.addButton(b); self.chips[key] = b; fl.addWidget(b)
             b.toggled.connect(self._filters_changed)
         fl.addStretch(1)
         v.addLayout(fl)
 
-        # the category tree on the left, everything about the signs on the right
-        main = QHBoxLayout(); main.setSpacing(10)
+        # the category tree beside (wide) or above (narrow) everything about the signs
+        self.main_box = main = QBoxLayout(QBoxLayout.LeftToRight); main.setSpacing(S[2])
+        self.tree_split = ls.DotSplitter(Qt.Horizontal, body)       # wide: a draggable divider between the card and the list
+        self.tree_split.setChildrenCollapsible(False); self.tree_split.setHandleWidth(11)
+        self.tree_split.reset_requested.connect(self.reset_tree_width)
+        self.tree_split.hide()
+        self._tree_w = ls.read_int(ls.K_TREE_W, TREE_W, TREE_MIN, TREE_MAX)
+        self._tree_ready = False                                # True once the saved width was applied (then resizes are the user's)
+        self._tree_save = ls.Debounce(self._save_tree_w, parent=self)
         main.addWidget(self._build_tree_panel())
-        right = QWidget(); right.setObjectName("signs_col"); rv = QVBoxLayout(right)
-        rv.setContentsMargins(0, 0, 0, 0); rv.setSpacing(8)
+        right = QWidget(); right.setObjectName("signs_col"); rv = QVBoxLayout(right); self.signs_col = right
+        rv.setContentsMargins(0, 0, 0, 0); rv.setSpacing(S[1])
         main.addWidget(right, 1)
+        self.tree_panel.installEventFilter(self)
         v.addLayout(main, 1)
         v = rv
 
-        cr = QHBoxLayout(); cr.setSpacing(8)
         # (the old category drop-down is kept in sync with the tree but hidden: the tree replaced it)
         self.cat_combo = QComboBox(self.body); self.cat_combo.hide()
         self.cat_combo.currentIndexChanged.connect(self._category_changed)
-        self.count = plain_label("", style=MUTED); cr.addWidget(self.count, 1)
-        self.b_move_sel = btn("Move selected to...", "", 34, tip="Move the selected signs to a category (hold Ctrl or Shift to select several)")
+        self.count = plain_label("", wrap=True, style=MUTED)
+        self.b_move_sel = cp.sized_btn("Move selected to...", "", CH["sm"], tip="Move the selected signs to a category (hold Ctrl or Shift to select several)")
         self.b_move_sel.clicked.connect(self.move_selected_dialog)
-        self.b_new_sign = btn("Record a new sign", "", 34, tip="Record a new sign and choose its category")
+        self.b_new_sign = cp.sized_btn("Record a new sign", "primary", CH["sm"], tip="Record a new sign and choose its category")
         self.b_new_sign.clicked.connect(self.record_new)
-        self.b_pkg_export = btn("Export...", "", 34, tip="Save signs (with their examples) in a file to share or keep")
-        self.b_pkg_import = btn("Import...", "", 34, tip="Add signs from a file someone gave you")
+        self.b_pkg_export = cp.sized_btn("Export...", "", CH["sm"], tip="Save signs (with their examples) in a file to share or keep")
+        self.b_pkg_import = cp.sized_btn("Import...", "", CH["sm"], tip="Add signs from a file someone gave you")
         self.b_pkg_export.clicked.connect(self.open_export); self.b_pkg_import.clicked.connect(self.open_import)
-        cr.addWidget(self.b_move_sel); cr.addWidget(self.b_new_sign)
-        cr.addWidget(self.b_pkg_export); cr.addWidget(self.b_pkg_import)
+        cr = QHBoxLayout(); cr.setSpacing(S[1])                         # how many signs, and the actions on them
+        cr.addWidget(self.count, 1); cr.addWidget(self.b_move_sel); cr.addWidget(self.b_new_sign)
         v.addLayout(cr)
         self._fill_categories()
         self._fill_tree()
         v.addWidget(self._build_bulk())
 
-        pr = QHBoxLayout()
-        self.phrase_btn = btn("Show the whole phrase", "primary", 42)
+        self.phrase_row = QWidget(); pr = QHBoxLayout(self.phrase_row); pr.setContentsMargins(0, 0, 0, 0); pr.setSpacing(S[1])
+        self.phrase_btn = cp.sized_btn("Show the whole phrase", "primary", CH["md"])
         self.phrase_btn.clicked.connect(self.play_current_phrase); self.phrase_btn.hide()
-        self.missing = plain_label("", wrap=True, style=f"color:{theme.WARN};font-size:14px;"); self.missing.hide()
+        self.missing = plain_label("", wrap=True, style="color:{warning_text};font-size:{fs_body}px;"); self.missing.hide()
         pr.addWidget(self.phrase_btn); pr.addWidget(self.missing, 1)
-        v.addLayout(pr)
+        self.phrase_row.hide(); v.addWidget(self.phrase_row)
 
         split = GripSplitter(); self.split = split
-        top = QWidget(); tl = QVBoxLayout(top); tl.setContentsMargins(0, 0, 0, 0); tl.setSpacing(6)
-        self.empty = plain_label("", wrap=True, style=f"color:{theme.MUTED};font-size:16px;padding:12px;")
+        top = QWidget(); tl = QVBoxLayout(top); tl.setContentsMargins(0, 0, 0, 0); tl.setSpacing(S[0])
+        self.empty = plain_label("", wrap=True, style="color:{text_muted};font-size:{fs_body_lg}px;padding:12px;")
         self.empty.setAlignment(Qt.AlignCenter); self.empty.hide()
-        self.b_first = btn("Teach my first sign", "primary", 56, size_px=18)
+        self.b_first = cp.sized_btn("Teach my first sign", "primary", CH["lg"], size_px=theme.FONT["title"])
         self.b_first.clicked.connect(self.teach_first); self.b_first.hide()
-        self.list = SignList()
+        self.list = SignList(); self.list.setObjectName("signlist")
+        theme.style(self.list, "QListWidget#signlist{background:{surface_alt};border:1px solid {border};"
+                               "border-radius:{radius_lg}px;padding:4px;outline:none;}")
+        theme.bind(self.list, lambda w: w.viewport().update())
         self.list.setViewMode(QListView.IconMode); self.list.setResizeMode(QListView.Adjust)
         self.list.setMovement(QListView.Static); self.list.setUniformItemSizes(True)
         self.list.setGridSize(CELL); self.list.setSpacing(0); self.list.setWrapping(True)
@@ -406,17 +461,20 @@ class LibraryTab(QWidget):
         self.list.setDragEnabled(True); self.list.setDragDropMode(QAbstractItemView.DragOnly)
         self.list.setDefaultDropAction(Qt.MoveAction)
         self.list.itemSelectionChanged.connect(self._update_selection_buttons)
-        self.list.setItemDelegate(SignDelegate(self.list)); self.list.setMinimumHeight(2 * CELL.height() + 4)
+        self.list.setItemDelegate(SignDelegate(self.list)); self.list.setMinimumHeight(2 * CELL.height() + LIST_PAD)
         self.list.itemClicked.connect(lambda it: self.play_entry.emit(it.data(ROLE_ID)))
         self.list.itemDoubleClicked.connect(lambda it: self.play_entry.emit(it.data(ROLE_ID)))
         self.list.itemActivated.connect(lambda it: self.play_entry.emit(it.data(ROLE_ID)))
         self.list.currentItemChanged.connect(self._on_current)
         self.list.verticalScrollBar().valueChanged.connect(lambda _: self._vis.start())
         tl.addWidget(self.empty); tl.addWidget(self.b_first, 0, Qt.AlignHCenter); tl.addWidget(self.list, 1)
-        self.chk_hidden = TickBox("Show signs I hid"); self.chk_hidden.setStyleSheet(f"font-size:13px;color:{theme.MUTED};")
+        self.chk_hidden = TickBox("Show signs I hid")
+        f = self.chk_hidden.font(); f.setPixelSize(theme.FONT["body"]); self.chk_hidden.setFont(f)
         self.chk_hidden.toggled.connect(self._filters_changed)
-        tl.addWidget(self.chk_hidden, 0, Qt.AlignLeft)
-        top.setMinimumHeight(2 * CELL.height() + 4 + 6 + self.chk_hidden.sizeHint().height())
+        br = QHBoxLayout(); br.setSpacing(S[1])                         # under the list: the filter, and the sign files
+        br.addWidget(self.chk_hidden); br.addStretch(1); br.addWidget(self.b_pkg_export); br.addWidget(self.b_pkg_import)
+        tl.addLayout(br)
+        top.setMinimumHeight(2 * CELL.height() + LIST_PAD + S[0] + max(self.chk_hidden.sizeHint().height(), CH["sm"]))
         split.addWidget(top)
         panel = self._build_edit(); self.panel = panel
         panel.setMinimumHeight(self.PANEL_MIN)
@@ -424,41 +482,160 @@ class LibraryTab(QWidget):
         split.setStretchFactor(0, 1); split.setStretchFactor(1, 1)
         split.drag_done.connect(self._save_ratio); split.reset_done.connect(self._save_ratio)
         v.addWidget(split, 1)
+        theme.bind(self, LibraryTab._on_theme)
+        self._adapt()
+
+    def _on_theme(self):
+        """Thumbnails bake the skeleton colours of the theme they were drawn in: draw them again."""
+        self._cache.clear(); self._queue = []
+        for i in range(self.list.count()):
+            self.list.item(i).setData(Qt.DecorationRole, None)
+        self.list.viewport().update()
+        self._vis.start()
+
+    # ------------------------------------------------------------------ responsive layout
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._adapt()
+
+    def _adapt(self):
+        """Wide: the category tree is a card on the left. Narrow (the usual case beside the big stage): the tree
+        sits above the list behind a 'Categories' header that opens and closes it."""
+        if not hasattr(self, "main_box") or self.tax is None:
+            return
+        wide = self.width() >= WIDE_MIN
+        if wide == getattr(self, "_wide", None):
+            return
+        self._wide = wide
+        self._tree_ready = False
+        self.main_box.setDirection(QBoxLayout.TopToBottom)
+        if wide:                                                # the card and the list live in the draggable splitter
+            self.main_box.removeWidget(self.tree_panel); self.main_box.removeWidget(self.signs_col)
+            self.tree_panel.setMinimumWidth(max(TREE_MIN, self.tree_panel.minimumSizeHint().width()))
+            self.tree_panel.setMaximumWidth(TREE_MAX)
+            self.tree_split.addWidget(self.tree_panel); self.tree_split.addWidget(self.signs_col)
+            self.tree_split.setStretchFactor(0, 0); self.tree_split.setStretchFactor(1, 1)
+            self.main_box.addWidget(self.tree_split, 1); self.tree_split.show()
+            QTimer.singleShot(0, self._apply_tree_w)
+        else:
+            self.main_box.removeWidget(self.tree_split); self.tree_split.hide()
+            self.tree_panel.setMinimumWidth(0); self.tree_panel.setMaximumWidth(16777215)
+            if self.main_box.indexOf(self.tree_panel) < 0:            # (not there yet only after having been wide)
+                self.main_box.addWidget(self.tree_panel)
+            if self.main_box.indexOf(self.signs_col) < 0:
+                self.main_box.addWidget(self.signs_col, 1)
+            self.tree_panel.show(); self.signs_col.show()
+        self.tree_title.setVisible(wide); self.tree_fold.toggle.setVisible(not wide)
+        self.tree_fold.set_open(True if wide else self._tree_open)
+        self.tree_fold.body.setVisible(True if wide else self._tree_open)
+        self.tree.setMinimumHeight(2 * CELL.height() if wide else 160)
+        m = theme.SPACE[2] if wide else theme.SPACE[1]                 # a folded header is a slim bar
+        self.tree_panel.layout().setContentsMargins(m, m if wide else theme.SPACE[0], m, m if wide else theme.SPACE[0])
+
+    # ------------------------------------------------------------------ draggable divider (category card | signs list)
+    def _apply_tree_w(self):
+        """Give the category card its saved width (wide layout only; retried when the tab is first shown)."""
+        if not getattr(self, "_wide", False):
+            return
+        total = self.tree_split.width()
+        if total <= 0 or not self.tree_split.isVisible():
+            return
+        w = max(self.tree_panel.minimumWidth(), min(self._tree_w, self.tree_panel.maximumWidth(),
+                                                     total - self.tree_split.handleWidth() - self.signs_col.minimumSizeHint().width()))
+        self._tree_ready = False
+        try:
+            self.tree_split.setSizes([w, max(total - w, 1)])
+        finally:
+            self._tree_ready = True
+
+    def tree_width(self):
+        """Width of the category card beside the list (the saved / default one while the layout is narrow)."""
+        return self.tree_panel.width() if getattr(self, "_wide", False) and self._tree_ready else self._tree_w
+
+    def set_tree_width(self, w):
+        self._tree_w = max(TREE_MIN, min(int(w), TREE_MAX)); self._apply_tree_w()
+        if getattr(self, "_wide", False):
+            self._tree_save.poke()
+
+    def reset_tree_width(self):
+        self._tree_save.cancel(); self._tree_w = TREE_W; self._apply_tree_w(); ls.write(ls.K_TREE_W, TREE_W)
+
+    def _save_tree_w(self):
+        if getattr(self, "_wide", False) and self._tree_ready and self.tree_panel.width() > 0:
+            self._tree_w = max(TREE_MIN, min(self.tree_panel.width(), TREE_MAX))
+        ls.write(ls.K_TREE_W, self._tree_w)
+
+    def flush_layout(self):
+        self._tree_save.flush()
+
+    def reset_layout(self):
+        """Settings > Reset layout: both dividers back to where they started."""
+        self.reset_tree_width(); self.split.reset_ratio()
+
+    def eventFilter(self, o, ev):
+        if o is self.tree_panel and ev.type() == QEvent.Resize and getattr(self, "_tree_ready", False) \
+                and getattr(self, "_wide", False):
+            self._tree_w = max(TREE_MIN, min(self.tree_panel.width(), TREE_MAX)); self._tree_save.poke()
+        return False
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        if getattr(self, "_wide", False) and not self._tree_ready:
+            QTimer.singleShot(0, self._apply_tree_w)
 
     # ------------------------------------------------------------------ category tree
     def _build_tree_panel(self):
-        panel = QWidget(); panel.setObjectName("tree_panel"); self.tree_panel = panel
-        panel.setMinimumWidth(210); panel.setMaximumWidth(300)
-        tv = QVBoxLayout(panel); tv.setContentsMargins(0, 0, 0, 0); tv.setSpacing(6)
-        tv.addWidget(plain_label("Categories", style=f"{MUTED}font-weight:bold;"))
+        S, CH = theme.SPACE, theme.CONTROL
+        panel = card(); self.tree_panel = panel                 # (a card, like the other panels)
+        self._tree_open = False                                 # narrow layout: is the tree folded open?
+        tv = QVBoxLayout(panel); tv.setContentsMargins(S[2], S[2], S[2], S[2]); tv.setSpacing(S[1])
+        self.tree_title = plain_label("Categories", style=CAPTION + "font-weight:bold;")
+        self.tree_fold = Collapsible("Categories")              # narrow layout: the header that opens the tree
+        self.tree_fold.toggle.toggled.connect(self._tree_folded)
+        tv.addWidget(self.tree_title); tv.addWidget(self.tree_fold)
         self.tree = None
         if self.tax is None:                                  # (a library without a taxonomy: no tree)
             panel.hide(); return panel
+        inner = self.tree_fold.body_layout; inner.setContentsMargins(0, 0, 0, 0); inner.setSpacing(S[1])
         self.tree = cp.CategoryTree(self.tax, all_item="All signs", drag=True)
-        self.tree.setMinimumHeight(2 * CELL.height() + 4)
+        self.tree.setMinimumHeight(2 * CELL.height())
         self.tree.setToolTip("Drag a category onto another one to move it, or signs onto a category to put them there")
         self.tree.currentItemChanged.connect(self._tree_current)
         self.tree.node_dropped.connect(self.on_node_dropped)
         self.tree.signs_dropped.connect(self.on_signs_dropped)
         self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._tree_context)
-        tv.addWidget(self.tree, 1)
+        inner.addWidget(self.tree, 1)
         self.tbtns = {}
-        grid = QVBoxLayout(); grid.setSpacing(4)
+        grid = QVBoxLayout(); grid.setSpacing(S[1])
         rows = ((("new", "New category"), ("sub", "New sub-category")), (("rename", "Rename"), ("delete", "Delete")),
                 (("up", "Move up"), ("down", "Move down")))
         actions = dict(new=self.new_category, sub=self.new_subcategory, rename=self.rename_node, delete=self.delete_node,
                        up=lambda: self.move_node_step(-1), down=lambda: self.move_node_step(1))
         for pair in rows:
-            r = QHBoxLayout(); r.setSpacing(4)
+            r = QHBoxLayout(); r.setSpacing(S[1])
             for key, text in pair:
-                b = btn(text, "danger" if key == "delete" else "", 32); b.setStyleSheet("padding:2px 6px;font-size:13px;")
+                b = cp.sized_btn(text, "danger" if key == "delete" else "", CH["sm"])
+                theme.style(b, "QPushButton{padding:4px 6px;font-size:{fs_caption}px;}")        # two to a row in a narrow card
                 b.clicked.connect(lambda _=False, f=actions[key]: f())
-                self.tbtns[key] = b; r.addWidget(b)
+                self.tbtns[key] = b; r.addWidget(b, 1)
             grid.addLayout(r)
-        tv.addLayout(grid)
-        self.tree_hint = hint("", 12); tv.addWidget(self.tree_hint)
+        inner.addLayout(grid)
+        self.tree_hint = hint("", theme.FONT["caption"]); inner.addWidget(self.tree_hint)
+        self._tree_current_name()
         return panel
+
+    def _tree_folded(self, on):
+        self._tree_open = bool(on)
+
+    def _tree_current_name(self):
+        """Narrow layout: the folded header names the chosen category."""
+        if self.tree is None:
+            return
+        it = self.tree.currentItem()
+        name = it.text(0).split("  (")[0] if it is not None else "All signs"
+        self.tree_fold.set_title(f"Categories: {name}")
+        self.tree_fold.toggle.setToolTip("Show or hide the categories")
 
     def tree_editable(self):
         """The tree can be changed only when signs can be saved at all (persistent store, not read-only)."""
@@ -487,6 +664,7 @@ class LibraryTab(QWidget):
             self._tree_busy = False
         self._sync_category()
         self._update_tree_buttons()
+        self._tree_current_name()
 
     def _sync_category(self):
         """`category` (a name, for the bulk buttons) follows the chosen node; the hidden combo follows it too."""
@@ -503,6 +681,7 @@ class LibraryTab(QWidget):
         self.node = nid or None
         self._sync_category()
         self._update_tree_buttons()
+        self._tree_current_name()
         self.refresh()
 
     def node_ids(self):
@@ -693,7 +872,7 @@ class LibraryTab(QWidget):
             self.tree.setCurrentItem(it)
         self.tree_menu().exec(self.tree.viewport().mapToGlobal(pos))
 
-    PANEL_MIN = 130          # the Save / Cancel row plus a sliver of the form
+    PANEL_MIN = 112          # the Save / Cancel row plus a sliver of the form
 
     # ------------------------------------------------------------------ remembered splitter position
     def bind_settings(self, get, set_):
@@ -733,29 +912,31 @@ class LibraryTab(QWidget):
 
     # ------------------------------------------------------------------ switch on / off in bulk
     def _build_bulk(self):
+        S, CH = theme.SPACE, theme.CONTROL
         box = card(); self.bulk_box = box
-        bl = QVBoxLayout(box); bl.setContentsMargins(10, 6, 10, 6); bl.setSpacing(4)
-        self.all_label = plain_label("", style="font-size:15px;font-weight:bold;")
-        self.b_all_on = btn("Switch all on", "", 32); self.b_all_off = btn("Switch all off", "", 32)
+        bl = QVBoxLayout(box); bl.setContentsMargins(S[2], S[1], S[2], S[1]); bl.setSpacing(S[1])
+        self.all_label = plain_label("", style="font-size:{fs_body_lg}px;font-weight:bold;")
+        self.b_all_on = cp.sized_btn("Switch all on", "", CH["sm"]); self.b_all_off = cp.sized_btn("Switch all off", "", CH["sm"])
         self.b_all_on.setToolTip("Switch on every sign in the dictionary (signs you hid stay as they are)")
         self.b_all_off.setToolTip("Switch off every sign, including the ones you recorded. You can undo it for a little while.")
         self.b_all_on.clicked.connect(lambda: self.bulk(None, True)); self.b_all_off.clicked.connect(lambda: self.bulk(None, False))
-        self.b_groups = btn("Switch by group...", "", 32)
+        self.b_groups = cp.sized_btn("Switch by group...", "", CH["sm"])
         self.b_groups.setToolTip("Switch a whole collection (recorded by me, switched on, dictionary) "
                                  "or any category on or off")
         self.b_groups.clicked.connect(self.open_groups)
         self.all_row = AdaptiveRow(self.all_label, [self.b_all_on, self.b_all_off, self.b_groups]); bl.addWidget(self.all_row)
-        self.cat_label = plain_label("", style="font-size:15px;")
-        self.b_cat_on = btn("Switch on", "", 32); self.b_cat_off = btn("Switch off", "", 32)
+        self.cat_label = plain_label("", wrap=True, style="font-size:{fs_body_lg}px;")
+        self.b_cat_on = cp.sized_btn("Switch on", "", CH["sm"]); self.b_cat_off = cp.sized_btn("Switch off", "", CH["sm"])
         self.b_cat_on.clicked.connect(lambda: self.bulk(self.category, True))
         self.b_cat_off.clicked.connect(lambda: self.bulk(self.category, False))
         self.cat_row = AdaptiveRow(self.cat_label, [self.b_cat_on, self.b_cat_off]); bl.addWidget(self.cat_row)
         # undo bar
         self.undo_bar = QFrame(); self.undo_bar.setObjectName("undobar")
-        self.undo_bar.setStyleSheet(f"QFrame#undobar{{background:{theme.WARN_BG};border-radius:10px;}}")
-        ul = QHBoxLayout(self.undo_bar); ul.setContentsMargins(10, 4, 6, 4); ul.setSpacing(8)
-        self.undo_label = plain_label("", wrap=True, style="font-size:15px;font-weight:bold;color:#92400e;")
-        self.b_undo = btn("Undo", "primary", 32); self.b_undo.clicked.connect(self.undo_bulk)
+        theme.style(self.undo_bar, "QFrame#undobar{background:{warning_tint};border:1px solid {warning@45};"
+                                   "border-radius:{radius_md}px;}")
+        ul = QHBoxLayout(self.undo_bar); ul.setContentsMargins(S[1] + 4, S[0], S[0], S[0]); ul.setSpacing(S[1])
+        self.undo_label = plain_label("", wrap=True, style="font-size:{fs_body_lg}px;font-weight:bold;color:{warning_text};")
+        self.b_undo = cp.sized_btn("Undo", "primary", CH["sm"]); self.b_undo.clicked.connect(self.undo_bulk)
         ul.addWidget(self.undo_label, 1); ul.addWidget(self.b_undo)
         self.undo_bar.hide(); bl.addWidget(self.undo_bar)
         return box
@@ -829,7 +1010,7 @@ class LibraryTab(QWidget):
             self.b_cat_on.setEnabled(False); self.b_cat_off.setEnabled(False)
             self.b_cat_on.setText("Switch on"); self.b_cat_off.setText("Switch off")
             self.cat_row.setVisible(False)                   # nothing to act on until a category is chosen
-        self.cat_label.setStyleSheet(f"background:transparent;font-size:15px;" + ("" if cat else f"color:{theme.MUTED};"))
+        theme.style(self.cat_label, "background:transparent;font-size:{fs_body_lg}px;" + ("" if cat else "color:{text_muted};"))
         self.b_cat_on.setToolTip(tip); self.b_cat_off.setToolTip(tip)
         if not cat:
             self.b_cat_on.setToolTip(tip); self.b_cat_off.setToolTip(tip)
@@ -950,45 +1131,49 @@ class LibraryTab(QWidget):
         return mb.clickedButton() is ok
 
     def _build_edit(self):
-        wrap = QWidget(); wv = QVBoxLayout(wrap); wv.setContentsMargins(0, 0, 0, 0)
-        self.pick_hint = hint("Tap a sign above to see it, switch it on, or record your own example.", 15)
-        self.pick_hint.setAlignment(Qt.AlignCenter)
-        wv.addWidget(self.pick_hint)
+        S, CH = theme.SPACE, theme.CONTROL
+        wrap = QWidget(); wv = QVBoxLayout(wrap); wv.setContentsMargins(0, 0, 0, 0); wv.setSpacing(S[1])
+        self.pick_hint = hint("Tap a sign above to see it, switch it on, or record your own example.", theme.FONT["body_lg"])
+        self.pick_hint.setAlignment(Qt.AlignCenter)             # (a calm card at the top: the hint stays with the panel)
+        theme.style(self.pick_hint, "background:{surface};border:1px dashed {border_strong};border-radius:{radius_lg}px;"
+                                    "padding:16px;color:{text_muted};font-size:{fs_body_lg}px;")
+        wv.addWidget(self.pick_hint, 0, Qt.AlignTop)
         sa = QScrollArea(); sa.setWidgetResizable(True); self.edit_scroll = sa; sa.setMinimumHeight(60)
+        sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff); sa.setFrameShape(QFrame.NoFrame)
         box = card(); self.edit_box = box
-        g = QVBoxLayout(box); g.setContentsMargins(16, 14, 16, 14); g.setSpacing(8)
-        self.ed_head = heading("", 24)
+        g = QVBoxLayout(box); g.setContentsMargins(S[3], S[2], S[3], S[2]); g.setSpacing(S[1])
+        self.ed_head = heading("", theme.FONT["h2"])
         self.ed_info = plain_label("", wrap=True, style=MUTED)
         g.addWidget(self.ed_head); g.addWidget(self.ed_info)
-        self.need_mine = plain_label("", wrap=True, style=f"color:#92400e;background:{theme.WARN_BG};border-radius:10px;padding:8px 10px;font-size:14px;")
+        self.need_mine = plain_label("", wrap=True, style="color:{warning_text};background:{warning_tint};"
+                                     "border-radius:{radius_md}px;padding:8px 12px;font-size:{fs_body}px;")
         g.addWidget(self.need_mine)
-        self.b_take = btn("Record my own example", "primary", 54, size_px=18)
+        self.b_take = cp.sized_btn("Record my own example", "primary", CH["lg"], size_px=theme.FONT["title"])
         self.b_take.clicked.connect(lambda: self._record("take"))
         g.addWidget(self.b_take)
 
-        row = QHBoxLayout(); row.setSpacing(12)
+        row = QHBoxLayout(); row.setSpacing(S[2])
         self.sw_active = Switch(False); self.sw_active.setAccessibleName("Switched on - use in conversation")
         self.sw_active.toggled.connect(self.set_active_cur)
-        lab = plain_label("Switched on", style="font-size:17px;font-weight:bold;")
+        lab = plain_label("Switched on", style="font-size:{fs_title}px;font-weight:bold;")
         row.addWidget(self.sw_active); row.addWidget(lab); row.addStretch(1)
         self.active_row = QWidget(); self.active_row.setLayout(row)
         g.addWidget(self.active_row)
-        self.active_note = hint("When this is on, I will recognise this sign while you talk.", 15)
+        self.active_note = hint("When this is on, I will recognise this sign while you talk.", theme.FONT["body"])
         g.addWidget(self.active_note)
 
-        self.ed_label = QLineEdit(); self.ed_label.setMaxLength(80); self.ed_label.setMinimumHeight(44)
+        self.ed_label = QLineEdit(); self.ed_label.setMaxLength(80); self.ed_label.setMinimumHeight(CH["md"])
         self.ed_label.setPlaceholderText("The word that gets written when I see this sign")
-        self.ed_label.setStyleSheet("font-size:17px;")
         self.ed_label.textChanged.connect(lambda t: auto_direction(self.ed_label, t))
         g.addWidget(plain_label("Word that gets written", style=MUTED)); g.addWidget(self.ed_label)
-        sv = QHBoxLayout(); sv.setSpacing(8)
-        self.b_save = btn("Save", "good", 46); self.b_cancel = btn("Cancel", "", 46)
+        sv = QHBoxLayout(); sv.setSpacing(S[1])
+        self.b_save = cp.sized_btn("Save", "good", CH["md"]); self.b_cancel = cp.sized_btn("Cancel", "", CH["md"])
         self.b_save.clicked.connect(self.save); self.b_cancel.clicked.connect(self._fill_form)
         sv.addWidget(self.b_save); sv.addWidget(self.b_cancel); sv.addStretch(1)
-        self.ed_msg = plain_label("", wrap=True, style="font-size:14px;")
+        self.ed_msg = plain_label("", wrap=True, style="font-size:{fs_body}px;")
 
         more = Collapsible("More options"); self.more = more; ml = more.body_layout
-        self.ed_notes = QPlainTextEdit(); self.ed_notes.setFixedHeight(60)
+        self.ed_notes = QPlainTextEdit(); self.ed_notes.setFixedHeight(2 * CH["lg"] - S[1])
         self.ed_notes.setPlaceholderText("Notes about this sign (optional)")
         self.ed_alias = QLineEdit(); self.ed_alias.setPlaceholderText("Other words that find this sign, separated by commas")
         self.ed_cat = cp.CategoryPicker(self.lib)
@@ -996,16 +1181,16 @@ class LibraryTab(QWidget):
         self.ed_alias.textChanged.connect(lambda t: auto_direction(self.ed_alias, t))
         for n, w in (("Notes", self.ed_notes), ("Other words", self.ed_alias), ("Category", self.ed_cat)):
             ml.addWidget(plain_label(n, style=MUTED)); ml.addWidget(w)
-        self.b_rerec = btn("Record this sign again (replace)", "", 42)
-        self.b_hide = btn("Hide", "", 42); self.b_reset = btn("Undo my changes", "", 42)
-        self.b_delete = btn("Delete this sign", "danger", 42)
-        self.b_export = btn("Save my examples for training...", "", 42)
+        self.b_rerec = cp.sized_btn("Record this sign again (replace)", "", CH["md"])
+        self.b_hide = cp.sized_btn("Hide", "", CH["md"]); self.b_reset = cp.sized_btn("Undo my changes", "", CH["md"])
+        self.b_delete = cp.sized_btn("Delete this sign", "danger", CH["md"])
+        self.b_export = cp.sized_btn("Save my examples for training...", "", CH["md"])
         self.b_rerec.clicked.connect(lambda: self._record("replace"))
         self.b_hide.clicked.connect(self.toggle_hidden); self.b_reset.clicked.connect(self.reset_sign)
         self.b_delete.clicked.connect(self.delete_sign); self.b_export.clicked.connect(self.export_signs)
-        r2 = QHBoxLayout(); r2.addWidget(self.b_hide); r2.addWidget(self.b_reset)
+        r2 = QHBoxLayout(); r2.setSpacing(S[1]); r2.addWidget(self.b_hide); r2.addWidget(self.b_reset)
         ml.addWidget(self.b_rerec); ml.addLayout(r2); ml.addWidget(self.b_delete); ml.addWidget(self.b_export)
-        ml.addWidget(hint("Your changes are stored encrypted on this computer. The dictionary files are never changed.", 13))
+        ml.addWidget(hint("Your changes are stored encrypted on this computer. The dictionary files are never changed.", theme.FONT["caption"]))
         g.addWidget(more)
         # 'My recordings': a second drop-down under 'More options' - the examples I recorded (or learned) of this sign
         self.rec_box = Collapsible("My recordings"); rl = self.rec_box.body_layout
@@ -1017,8 +1202,10 @@ class LibraryTab(QWidget):
         g.addWidget(self.rec_box)
         self.rec_box.hide()
         sa.setWidget(box); wv.addWidget(sa, 1)
+        for coll in (more, self.rec_box):                       # an opened section scrolls to the top of the small panel
+            coll.toggle.toggled.connect(lambda on, c=coll: on and QTimer.singleShot(0, lambda: self._reveal(c)))
         self.save_bar = QWidget(); self.save_bar.setLayout(sv)          # pinned below the scroll area: always visible
-        sv.setContentsMargins(0, 4, 0, 0)
+        sv.setContentsMargins(0, S[0], 0, 0)
         wv.addWidget(self.ed_msg); wv.addWidget(self.save_bar)
         self._edit_widgets = [self.ed_label, self.ed_notes, self.ed_alias, self.ed_cat, self.b_save, self.b_cancel,
                               self.b_reset, self.b_hide, self.b_delete, self.b_rerec, self.b_take, self.sw_active]
@@ -1029,6 +1216,13 @@ class LibraryTab(QWidget):
         self._set_edit_enabled(False)
         sa.hide(); self.save_bar.hide(); self.ed_msg.hide()
         return wrap
+
+    def _reveal(self, coll):
+        try:
+            y = coll.mapTo(self.edit_box, QPoint(0, 0)).y()
+            self.edit_scroll.verticalScrollBar().setValue(max(y - theme.SPACE[1], 0))
+        except RuntimeError:
+            pass                                                   # the tab was closed meanwhile
 
     # ------------------------------------------------------------------ mirror (display only)
     def set_mirror(self, on):
@@ -1157,6 +1351,7 @@ class LibraryTab(QWidget):
             self._phrase = ([e.id for e in found], missing)
         ids, missing = self._phrase
         self.phrase_btn.setVisible(bool(ids) and len(words) >= 2)
+        self.phrase_row.setVisible(bool(ids) and len(words) >= 2 or bool(missing))
         self.phrase_btn.setText(f"Show the whole phrase ({len(ids)} sign{'s' if len(ids) != 1 else ''})")
         self.missing.setVisible(bool(missing))
         self.missing.setText("No sign found for: " + ", ".join(missing) if missing else "")
@@ -1195,8 +1390,8 @@ class LibraryTab(QWidget):
         try:
             pm = frame_pixmap(self.lib.thumbnail_frame(id_), THUMB.width(), THUMB.height(), mirror=mirror)
         except Exception:
-            pm = QPixmap(THUMB); pm.fill(QColor(theme.SCREEN))
-            p = QPainter(pm); p.setPen(QColor("#94a3b8")); p.drawText(pm.rect(), Qt.AlignCenter, "no picture"); p.end()
+            pm = QPixmap(THUMB); pm.fill(theme.qc("stage_bg"))
+            p = QPainter(pm); p.setPen(theme.qc("stage_text")); p.drawText(pm.rect(), Qt.AlignCenter, "no picture"); p.end()
         return pm
 
     def _fill_some(self):
@@ -1291,7 +1486,11 @@ class LibraryTab(QWidget):
 
     def say(self, text, err=False):
         self.ed_msg.setText(text); self.ed_msg.setVisible(bool(text) and self.edit_scroll.isVisibleTo(self))
-        self.ed_msg.setStyleSheet(f"font-size:14px;color:{theme.BAD if err else theme.GOOD};")
+        self._msg_err = bool(err)
+        self._style_msg()
+
+    def _style_msg(self):
+        theme.style(self.ed_msg, "font-size:{fs_body}px;color:{" + ("danger_text" if getattr(self, "_msg_err", False) else "success_text") + "};")
 
     @staticmethod
     def parse_aliases(text):
@@ -1312,13 +1511,13 @@ class LibraryTab(QWidget):
 
     def reload(self):
         """Re-read list / form after the library changed (also from outside this tab)."""
-        keep_msg = self.ed_msg.text(), self.ed_msg.styleSheet()
+        keep_msg = self.ed_msg.text(), getattr(self, "_msg_err", False)
         self._tree_timer.stop()
         self._fill_tree()
         self._fill_categories()
         self.refresh(keep=self.cur)
         self._fill_form()
-        self.ed_msg.setText(keep_msg[0]); self.ed_msg.setStyleSheet(keep_msg[1])
+        self.ed_msg.setText(keep_msg[0]); self._msg_err = keep_msg[1]; self._style_msg()
         self.ed_msg.setVisible(bool(keep_msg[0]) and self.edit_scroll.isVisibleTo(self))
 
     def after_change(self, id_):
@@ -1455,37 +1654,46 @@ class GroupSwitchDialog(QDialog):
 
     def __init__(self, tab, parent=None):
         super().__init__(parent or tab)
+        S, CH = theme.SPACE, theme.CONTROL
         self.tab = tab
         self.setWindowTitle("Switch signs on or off by group")
-        self.setStyleSheet(f"QDialog{{background:{theme.BG};}}")       # (a dialog does not inherit the page background)
-        self.resize(700, 660)
+        scr = QGuiApplication.primaryScreen()
+        av = scr.availableGeometry() if scr is not None else QRect(0, 0, 1280, 800)
+        self.resize(min(700, av.width() - 2 * S[4]), min(660, av.height() - 2 * S[4]))
         self.rows = {}                                    # (kind, key) -> (label, b_on, b_off)
-        v = QVBoxLayout(self); v.setContentsMargins(16, 14, 16, 14); v.setSpacing(8)
-        v.addWidget(heading("Switch signs on or off by group", 20))
-        v.addWidget(hint("A group switches ALL of its signs at once. You can undo the last change on the My signs screen.", 14))
-        self.note = plain_label("", wrap=True, style=f"font-size:15px;font-weight:bold;color:{theme.GOOD};")
+        v = QVBoxLayout(self); v.setContentsMargins(S[4], S[3] + S[1], S[4], S[3]); v.setSpacing(S[1])
+        v.addWidget(heading("Switch signs on or off by group", theme.FONT["h2"]))
+        v.addWidget(hint("A group switches ALL of its signs at once. You can undo the last change on the My signs screen.", theme.FONT["body"]))
+        self.note = plain_label("", wrap=True, style="font-size:{fs_body_lg}px;font-weight:bold;color:{success_text};")
         v.addWidget(self.note)
         sa = QScrollArea(); sa.setWidgetResizable(True); sa.setFrameShape(QFrame.NoFrame)
         sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        sa.setStyleSheet("QScrollArea{background:transparent;}")
-        inner = QWidget(); inner.setStyleSheet("background:transparent;"); self.col = QVBoxLayout(inner); self.col.setContentsMargins(0, 0, 6, 0); self.col.setSpacing(6)
+        inner = QWidget(); self.col = QVBoxLayout(inner); self.col.setContentsMargins(0, 0, S[2], 0); self.col.setSpacing(S[1])
         self.col.setAlignment(Qt.AlignTop)
         sa.setWidget(inner); v.addWidget(sa, 1)
         self._build_rows()
-        close = btn("Done", "primary", 44); close.clicked.connect(self.accept); v.addWidget(close)
+        sep = QFrame(); sep.setFixedHeight(1); theme.style(sep, "background:{border};border:none;")
+        v.addSpacing(S[1]); v.addWidget(sep)
+        foot = QHBoxLayout(); foot.setContentsMargins(0, S[1], 0, 0)               # a footer, not flush with the edge
+        close = cp.sized_btn("Done", "primary", CH["md"]); close.setMinimumWidth(close.fontMetrics().horizontalAdvance("Done") + 6 * S[3])
+        close.clicked.connect(self.accept); close.setDefault(True)
+        foot.addStretch(1); foot.addWidget(close)
+        v.addLayout(foot)
         self.refresh()
 
     def _build_rows(self):
-        self.col.addWidget(plain_label("Collections", style="font-size:16px;font-weight:bold;"))
+        S, CH = theme.SPACE, theme.CONTROL
+        self.col.addWidget(plain_label("Collections", style="font-size:{fs_title}px;font-weight:bold;"))
         first_cat = True
         for kind, key, title, _on, _n in self.tab.groups():
             if kind == "category" and first_cat:
-                self.col.addSpacing(8); self.col.addWidget(plain_label("Categories", style="font-size:16px;font-weight:bold;"))
+                self.col.addSpacing(S[1]); self.col.addWidget(plain_label("Categories", style="font-size:{fs_title}px;font-weight:bold;"))
                 first_cat = False
-            row = card(); h = QHBoxLayout(row); h.setContentsMargins(12, 8, 8, 8); h.setSpacing(8)
-            label = plain_label("", wrap=True, style="font-size:15px;")
-            b_on, b_off = btn("Switch on", "", 36), btn("Switch off", "", 36)
-            b_on.setMinimumWidth(104); b_off.setMinimumWidth(104)
+            row = card(); h = QHBoxLayout(row); h.setContentsMargins(S[2], S[1], S[1], S[1]); h.setSpacing(S[1])
+            label = plain_label("", wrap=True, style="font-size:{fs_body_lg}px;")
+            b_on, b_off = cp.sized_btn("Switch on", "", CH["sm"]), cp.sized_btn("Switch off", "", CH["sm"])
+            for b in (b_on, b_off):
+                b.setMinimumWidth(b.fontMetrics().horizontalAdvance("Switch off") + 4 * S[3])
             b_on.clicked.connect(lambda _=False, k=kind, c=key: self._act(k, c, True))
             b_off.clicked.connect(lambda _=False, k=kind, c=key: self._act(k, c, False))
             h.addWidget(label, 1); h.addWidget(b_on); h.addWidget(b_off)
@@ -1511,4 +1719,3 @@ class GroupSwitchDialog(QDialog):
         if changed:
             self.note.setText(self.tab.undo_label.text())
         self.refresh()
-

@@ -9,7 +9,7 @@ from collections import Counter, deque
 
 import numpy as np
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QDialog, QHBoxLayout, QLabel, QProgressBar, QVBoxLayout
+from PySide6.QtWidgets import QApplication, QDialog, QGridLayout, QLabel, QProgressBar, QVBoxLayout
 
 from ..live.fingers import ASPECT, FingerCalibrator, _hands, describe_hand, finger_features, hand_visible, hands_count
 from . import theme
@@ -25,38 +25,48 @@ class FingerDialog(QDialog):
         super().__init__(win)
         self.win = win
         self.setWindowTitle("Finger numbers")
-        self.setStyleSheet(f"QDialog{{background:{theme.BG};}}")
-        self.resize(560, 520)
+        self.resize(680, 560); self.setMinimumWidth(600)
         self.runner = None
         self._log = deque(maxlen=60)       # latest readings: (number read | None, five measurements | None, hand visible)
         self.aspect = ASPECT
         self._hold_done = 0                # frames the 'Done!' message stays before the live readout comes back
-        v = QVBoxLayout(self); v.setContentsMargins(20, 18, 20, 18); v.setSpacing(10)
-        v.addWidget(heading("Choose a word with your fingers", 22))
+        v = QVBoxLayout(self); v.setContentsMargins(24, 24, 24, 24); v.setSpacing(16)
+        v.addWidget(heading("Choose a word with your fingers", theme.FONT["h2"]))
         v.addWidget(hint("When I am not sure, I show numbered buttons: 1 = skip, 2 = retry, 3 and up = the words I suggest. "
                          "Hold up that many fingers and keep your hand steady. For 6 to 10, show 5 on one hand and the rest "
-                         "on the other. Hold one hand up in front of the camera, palm toward you, the other fingers folded in.", 14))
-        self.big = QLabel("?"); self.big.setAlignment(Qt.AlignCenter); self.big.setMinimumHeight(130)
-        self.big.setStyleSheet(f"font-size:96px;font-weight:bold;color:{theme.PRIMARY};background:#ffffff;border-radius:16px;")
-        v.addWidget(self.big)
-        self.msg = plain_label("Hold a hand up in front of the camera.", wrap=True, style="font-size:17px;font-weight:bold;")
-        v.addWidget(self.msg)
-        self.bar = QProgressBar(); self.bar.setRange(0, 100); self.bar.setTextVisible(False); self.bar.setFixedHeight(14)
-        self.bar.hide(); v.addWidget(self.bar)
-        self.detail = plain_label("", wrap=True, style=f"font-size:13px;color:{theme.MUTED};")
-        v.addWidget(self.detail)
-        self.mode_note = plain_label("", wrap=True, style=f"font-size:14px;color:{theme.MUTED};")
-        v.addWidget(self.mode_note)
-        row = QHBoxLayout(); row.setSpacing(8)
-        self.b_teach = btn("Teach me my fingers", "primary", 50); self.b_teach.clicked.connect(self.start_teaching)
-        self.b_reset = btn("Use the standard way", "", 50); self.b_reset.clicked.connect(self.reset_cal)
-        row.addWidget(self.b_teach, 2); row.addWidget(self.b_reset, 1)
-        v.addLayout(row)
-        self.b_copy = btn("Copy my readings (to send to support)", "", 40); self.b_copy.clicked.connect(self.copy_report)
+                         "on the other. Hold one hand up in front of the camera, palm toward you, the other fingers folded in.",
+                         theme.FONT["body"]))
+        # the live readout: the number, what it means in words, progress, details (tight together)
+        live = QVBoxLayout(); live.setSpacing(8); v.addLayout(live)
+        self.big = QLabel("?"); self.big.setAlignment(Qt.AlignCenter); self.big.setMinimumHeight(128)
+        theme.style(self.big, "font-size:96px;font-weight:bold;color:{primary_text};background:{surface};"
+                              "border:1px solid {border};border-radius:{radius_lg}px;")
+        live.addWidget(self.big)
+        self.msg = plain_label("Hold a hand up in front of the camera.", wrap=True,
+                               style="font-size:{fs_title}px;font-weight:600;")
+        self.msg.setAlignment(Qt.AlignCenter)
+        live.addWidget(self.msg)
+        self.bar = QProgressBar(); self.bar.setRange(0, 100); self.bar.setTextVisible(False); self.bar.setFixedHeight(8)
+        self.bar.hide(); live.addWidget(self.bar)
+        self.detail = plain_label("", wrap=True, style="font-size:{fs_caption}px;color:{text_muted};")
+        self.detail.hide(); live.addWidget(self.detail)
+        self.mode_note = plain_label("", wrap=True, style="font-size:{fs_body}px;color:{text_muted};")
+        live.addWidget(self.mode_note)
+        v.addStretch(1)
+        # four buttons, one grid: same height, same width; Done is the primary one
+        grid = QGridLayout(); grid.setHorizontalSpacing(8); grid.setVerticalSpacing(8)
+        grid.setColumnStretch(0, 1); grid.setColumnStretch(1, 1)
+        md = theme.CONTROL["md"]
+        self.b_teach = btn("Teach me my fingers", "", md); self.b_teach.clicked.connect(self.start_teaching)
+        self.b_reset = btn("Use the standard way", "", md); self.b_reset.clicked.connect(self.reset_cal)
+        theme.style(self.b_reset, "QPushButton:disabled{background:{surface};color:{text_faint};border:1px solid {border_strong};}")
+        self.b_copy = btn("Copy my readings (to send to support)", "", md); self.b_copy.clicked.connect(self.copy_report)
         self.b_copy.setToolTip("Copies a few numbers about what I read from your hand (never a picture) so you can paste them in a message")
-        v.addWidget(self.b_copy)
-        self.b_done = btn("Done", "", 46); self.b_done.clicked.connect(self.accept)
-        v.addWidget(self.b_done)
+        self.b_done = btn("Done", "primary", md); self.b_done.clicked.connect(self.accept)
+        self.b_done.setDefault(True)
+        grid.addWidget(self.b_teach, 0, 0); grid.addWidget(self.b_reset, 0, 1)
+        grid.addWidget(self.b_copy, 1, 0); grid.addWidget(self.b_done, 1, 1)
+        v.addLayout(grid)
         self._refresh_mode()
         if teach:
             self.start_teaching()
@@ -145,6 +155,7 @@ class FingerDialog(QDialog):
         hs = _hands(lm)
         v = finger_features(hs[0], aspect) if hs else None
         self._log.append((n, None if v is None else [float(x) for x in v], bool(hs)))
+        self.detail.setVisible(v is not None)
         self.detail.setText("" if v is None else
                             f"What I measure: index {v[0]:.2f}  middle {v[1]:.2f}  ring {v[2]:.2f}  pinky {v[3]:.2f}  thumb {v[4]:.2f}"
                             "   (up at 1.5 or more, folded at 1.2 or less). Only HOW MANY fingers are up counts - the names can be "

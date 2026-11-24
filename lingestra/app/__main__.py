@@ -28,6 +28,8 @@ def main(argv=None):
         args.source = f"landmarks:{files[0]}" if files else args.source
     app = QApplication(sys.argv[:1])
     app.setApplicationName("Lingestra")
+    from . import theme
+    theme.install(app)
     win = MainWindow(Config(source=args.source, model=args.model, send_mode=args.send_mode,
                             loop=args.demo, passphrase=args.passphrase, store_dir=args.store_dir))
     win.show()

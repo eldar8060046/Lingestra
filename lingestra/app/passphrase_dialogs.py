@@ -4,28 +4,67 @@ Plain text only. Password fields use QLineEdit.Password. The typed text is never
 never kept after the dialog is closed: read it with .passphrase() / .values() and drop it.
 """
 from PySide6.QtCore import QThread, Qt, Signal
-from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-                               QVBoxLayout)
+from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QLineEdit, QVBoxLayout
 
 from ..security.store import (MAX_PASSPHRASE, MIN_PASSPHRASE, InvalidPassphrase, StoreError, WrongPassphrase)
 from . import theme
+from .stage import field_height
+from .widgets import btn
 
 WARNING_TEXT = "There is no way to recover your signs if you forget this passphrase."
 WRONG_TEXT = "That passphrase is not right. Please try again."
 
 
+BANNER = {   # a state message as a tinted banner: (fill, text, border) tokens
+    "warning": "background:{warning_tint};color:{warning_text};border:1px solid {warning@45};",
+    "danger": "background:{danger_tint};color:{danger_text};border:1px solid {danger@45};",
+}
+BANNER_PAD = "border-radius:{radius_md}px;padding:8px 12px;font-weight:600;font-size:{fs_body}px;"
+
+
 def _label(text, style="", wrap=True):
+    """Plain-text label; `style` may use {tokens} (it follows the theme)."""
     lb = QLabel(text); lb.setTextFormat(Qt.PlainText); lb.setWordWrap(wrap)
-    if style:
-        lb.setStyleSheet(style)
+    theme.style(lb, "background:transparent;" + style)
     return lb
 
 
+def _banner(text, kind):
+    """A label drawn as a warning / danger banner."""
+    lb = _label(text)
+    theme.style(lb, BANNER[kind] + BANNER_PAD)
+    return lb
+
+
+def _field(label_text, field):
+    """A bold label directly above its (full width) field."""
+    box = QVBoxLayout(); box.setSpacing(4)
+    box.addWidget(_label(label_text, "font-weight:600;font-size:{fs_body}px;")); box.addWidget(field)
+    return box
+
+
+def _button_row(*buttons):
+    """Right-aligned row of equal-height buttons (the last one is the primary action)."""
+    row = QHBoxLayout(); row.setSpacing(8); row.addStretch(1)
+    for b in buttons:
+        row.addWidget(b)
+    return row
+
+
 def _password_field(placeholder=""):
-    e = QLineEdit(); e.setEchoMode(QLineEdit.Password); e.setMinimumHeight(40)
+    e = QLineEdit(); e.setEchoMode(QLineEdit.Password); field_height(e, theme.CONTROL["md"])
     e.setMaxLength(MAX_PASSPHRASE)
     e.setPlaceholderText(placeholder)
     return e
+
+
+def _fit_height(dlg):
+    """Grow the dialog if a message that just appeared (a wrapped banner) needs more room than it has."""
+    lay = dlg.layout()
+    lay.activate()
+    need = lay.totalHeightForWidth(dlg.width())
+    if need > dlg.height():
+        dlg.resize(dlg.width(), need)
 
 
 class UnlockDialog(QDialog):
@@ -36,25 +75,25 @@ class UnlockDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Unlock my signs")
         self.setModal(True); self.skipped = False
-        v = QVBoxLayout(self); v.setSpacing(10)
-        v.addWidget(_label("Your signs are protected with a passphrase.", "font-size:17px;font-weight:bold;"))
-        v.addWidget(_label("Type your passphrase to open them."))
+        v = QVBoxLayout(self); v.setContentsMargins(24, 24, 24, 24); v.setSpacing(16)
+        head = QVBoxLayout(); head.setSpacing(4); v.addLayout(head)
+        head.addWidget(_label("Your signs are protected with a passphrase.", "font-size:{fs_title}px;font-weight:bold;"))
+        head.addWidget(_label("Type your passphrase to open them.", "color:{text_muted};"))
         self.field = _password_field("Passphrase")
         self.field.returnPressed.connect(self._try)
         self.field.textChanged.connect(self._typed)
         v.addWidget(self.field)
-        self.error = _label(WRONG_TEXT, f"color:{theme.BAD};font-size:14px;font-weight:bold;")
+        self.error = _banner(WRONG_TEXT, "danger")
         self.error.setVisible(bool(wrong)); v.addWidget(self.error)
-        row = QHBoxLayout()
-        self.b_skip = QPushButton("Open without my signs"); self.b_skip.setMinimumHeight(40)
+        self.b_skip = btn("Open without my signs", "", theme.CONTROL["md"])
         self.b_skip.setAutoDefault(False); self.b_skip.clicked.connect(self._skip)
-        self.b_ok = QPushButton("Unlock"); self.b_ok.setMinimumHeight(40); self.b_ok.setDefault(True)
+        self.b_ok = btn("Unlock", "primary", theme.CONTROL["md"]); self.b_ok.setDefault(True); self.b_ok.setMinimumWidth(112)
         self.b_ok.setEnabled(False); self.b_ok.clicked.connect(self._try)
-        row.addWidget(self.b_skip); row.addStretch(1); row.addWidget(self.b_ok)
-        v.addLayout(row)
+        v.addLayout(_button_row(self.b_skip, self.b_ok))
         v.addWidget(_label("Without my signs, the dictionary still works but nothing new can be saved.",
-                           f"color:{theme.MUTED};font-size:13px;"))
-        self.setMinimumWidth(420)
+                           "color:{text_muted};font-size:{fs_caption}px;"))
+        self.setMinimumWidth(460)
+        self.resize(480, 10); _fit_height(self)
 
     def _typed(self, text):
         self.b_ok.setEnabled(bool(text))
@@ -78,32 +117,30 @@ class _PassphraseFormDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle(title); self.setModal(True)
         self.ask_old, self.ask_new = ask_old, ask_new
-        v = QVBoxLayout(self); v.setSpacing(10)
-        v.addWidget(_label(intro, "font-size:15px;"))
+        v = QVBoxLayout(self); v.setContentsMargins(24, 24, 24, 24); v.setSpacing(16)
+        v.addWidget(_label(intro, "font-size:{fs_body_lg}px;"))
         self.old = self.new = self.confirm = None
         if ask_old:
-            v.addWidget(_label("Your current passphrase", "font-weight:bold;"))
-            self.old = _password_field(); v.addWidget(self.old)
+            self.old = _password_field(); v.addLayout(_field("Your current passphrase", self.old))
             self.old.textChanged.connect(self._validate)
         if ask_new:
-            v.addWidget(_label("New passphrase", "font-weight:bold;"))
-            self.new = _password_field(); v.addWidget(self.new)
-            v.addWidget(_label("Type it again", "font-weight:bold;"))
-            self.confirm = _password_field(); v.addWidget(self.confirm)
+            self.new = _password_field(); v.addLayout(_field("New passphrase", self.new))
+            self.confirm = _password_field(); v.addLayout(_field("Type it again", self.confirm))
             self.new.textChanged.connect(self._validate); self.confirm.textChanged.connect(self._validate)
-            self.rule = _label(f"At least {MIN_PASSPHRASE} characters.", f"color:{theme.MUTED};font-size:13px;")
+            self.rule = _label(f"At least {MIN_PASSPHRASE} characters.", "color:{text_muted};font-size:{fs_caption}px;")
             v.addWidget(self.rule)
-            self.problem = _label("", f"color:{theme.BAD};font-size:13px;font-weight:bold;")
+            self.problem = _banner("", "danger")
             self.problem.setVisible(False); v.addWidget(self.problem)
-            self.warning = _label(WARNING_TEXT, f"color:{theme.WARN};font-size:14px;font-weight:bold;")
+            self.warning = _banner(WARNING_TEXT, "warning")
             v.addWidget(self.warning)
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        self.b_ok = buttons.button(QDialogButtonBox.Ok); self.b_ok.setText(ok_text)
-        buttons.button(QDialogButtonBox.Cancel).setText("Cancel")
-        buttons.accepted.connect(self._accept); buttons.rejected.connect(self.reject)
-        v.addWidget(buttons)
-        self.setMinimumWidth(440)
-        self._validate()
+        self.b_cancel = btn("Cancel", "", theme.CONTROL["md"]); self.b_cancel.setAutoDefault(False)
+        self.b_ok = btn(ok_text, "primary", theme.CONTROL["md"]); self.b_ok.setDefault(True)
+        self.b_cancel.setMinimumWidth(96); self.b_ok.setMinimumWidth(96)
+        self.b_cancel.clicked.connect(self.reject); self.b_ok.clicked.connect(self._accept)
+        v.addLayout(_button_row(self.b_cancel, self.b_ok))
+        self.setMinimumWidth(480)
+        self.resize(500, 10)
+        self._validate(); _fit_height(self)
 
     def problem_text(self) -> str:
         """What is wrong with the form right now ('' = fine)."""
@@ -132,6 +169,7 @@ class _PassphraseFormDialog(QDialog):
             if self.ask_old and text.startswith("Type your current"):
                 text = ""
             self.problem.setText(text); self.problem.setVisible(bool(text))
+            _fit_height(self)
 
     def _accept(self):
         if self._ready():

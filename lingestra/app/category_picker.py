@@ -12,7 +12,8 @@ import html
 import inspect
 import json
 
-from PySide6.QtCore import QMimeData, Qt, Signal
+from PySide6.QtCore import QMimeData, QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QPainter, QPen
 from PySide6.QtWidgets import (QAbstractItemView, QDialog, QFrame, QHBoxLayout, QInputDialog, QListWidget,
                                QMessageBox, QPushButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
@@ -28,6 +29,14 @@ NODE_MIME = "application/x-lingestra-node"       # one node id (dragged inside t
 
 
 # ---------------------------------------------------------------- small shared helpers
+def sized_btn(text, kind="", height=None, **kw):
+    """widgets.btn with an exact height (a push button otherwise grows to its padded size hint, 36 px, so a 32 px
+    control and a 'chip' would not line up)."""
+    b = btn(text, kind, height, **kw)
+    b.setFixedHeight(height or theme.CONTROL["md"])
+    return b
+
+
 def show_error(parent, text, title="That did not work"):
     QMessageBox.warning(parent, title, str(text))
 
@@ -120,10 +129,19 @@ class CategoryTree(QTreeWidget):
         self._items = {}
         self.setHeaderHidden(True)
         self.setUniformRowHeights(True)
+        self.setIndentation(theme.SPACE[3]); self.setAnimated(False)
+        self._drop = None                           # (QRect of the target row, zone) while something is dragged over
+        # comfortable rows (~32 px), a quiet look inside a card or popup; the selection is the one accent
+        theme.style(self, "QTreeWidget{background:transparent;border:none;outline:none;}"
+                          "QTreeWidget::item{padding:6px 8px;border-radius:{radius_sm}px;}"
+                          "QTreeWidget::item:hover{background:{surface_hover};}"
+                          "QTreeWidget::item:selected{background:{primary_tint};color:{primary_text};}")
+        theme.bind(self, lambda w: w.viewport().update())
         self.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.setSelectionMode(QAbstractItemView.SingleSelection)
         if drag:
-            self.setDragEnabled(True); self.setAcceptDrops(True); self.setDropIndicatorShown(True)
+            self.setDragEnabled(True); self.setAcceptDrops(True)
+            self.setDropIndicatorShown(False)       # (the drop target is painted below, in theme colours)
             self.setDragDropMode(QAbstractItemView.DragDrop)
             self.setDefaultDropAction(Qt.MoveAction)
 
@@ -201,8 +219,44 @@ class CategoryTree(QTreeWidget):
         if md.hasFormat(NODE_MIME) or md.hasFormat(SIGN_MIME):
             super().dragMoveEvent(ev)
             ev.acceptProposedAction()
+            pos = ev.position().toPoint()
+            it = self.itemAt(pos)
+            if it is None:
+                self._set_drop(None)
+            else:
+                rect = self.visualItemRect(it)
+                # signs always land ON a category; a category can also go above / below another one
+                zone = "on" if md.hasFormat(SIGN_MIME) or self.node_of_item(it) == ALL_NODE \
+                    else drop_zone(pos.y(), rect.top(), rect.height())
+                self._set_drop((rect, zone))
         else:
             ev.ignore()
+
+    def dragLeaveEvent(self, ev):
+        self._set_drop(None)
+        super().dragLeaveEvent(ev)
+
+    def _set_drop(self, drop):
+        if drop != self._drop:
+            self._drop = drop
+            self.viewport().update()
+
+    def paintEvent(self, ev):
+        super().paintEvent(ev)
+        if self._drop is None:
+            return
+        rect, zone = self._drop
+        p = QPainter(self.viewport()); p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(rect).adjusted(2, 1, -2, -1)
+        if zone == "on":                                        # a tinted outline around the row it would join
+            fill = theme.qc("primary"); fill.setAlpha(46)
+            p.setBrush(fill); p.setPen(QPen(theme.qc("primary"), 2))
+            p.drawRoundedRect(r.adjusted(1, 1, -1, -1), theme.RADIUS["sm"], theme.RADIUS["sm"])
+        else:                                                   # a line between two rows, with a dot at its start
+            y = r.top() if zone == "above" else r.bottom()
+            p.setPen(QPen(theme.qc("primary"), 2, Qt.SolidLine, Qt.RoundCap)); p.drawLine(QPointF(r.left() + 5, y), QPointF(r.right(), y))
+            p.setPen(Qt.NoPen); p.setBrush(theme.qc("primary")); p.drawEllipse(QPointF(r.left() + 3, y), 3.5, 3.5)
+        p.end()
 
     def dragEnterEvent(self, ev):
         md = ev.mimeData()
@@ -212,6 +266,7 @@ class CategoryTree(QTreeWidget):
             ev.ignore()
 
     def dropEvent(self, ev):
+        self._set_drop(None)
         md = ev.mimeData()
         pos = ev.position().toPoint()
         it = self.itemAt(pos)
@@ -260,19 +315,20 @@ class CategoryPicker(QWidget):
         self.ask_name = lambda title, label, text="": ask_name(self, title, label, text)    # replaceable (tests)
         self.show_error = lambda text: show_error(self, text)
         lay = QHBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(0)
-        self.button = QPushButton(); self.button.setMinimumHeight(40); self.button.setCursor(Qt.PointingHandCursor)
-        self.button.setStyleSheet("text-align:left;padding:4px 12px;font-size:15px;")
+        self.button = QPushButton(); self.button.setMinimumHeight(theme.CONTROL["md"]); self.button.setCursor(Qt.PointingHandCursor)
+        theme.style(self.button, "QPushButton{text-align:left;padding:7px 12px;}")
         self.button.setAccessibleName("Category")
         self.button.clicked.connect(self.open_popup)
         lay.addWidget(self.button, 1)
-        self.popup = QFrame(self, Qt.Popup)
-        self.popup.setStyleSheet(f"QFrame{{background:#ffffff;border:1px solid {theme.LINE};}}")
-        pv = QVBoxLayout(self.popup); pv.setContentsMargins(6, 6, 6, 6); pv.setSpacing(6)
+        self.popup = QFrame(self, Qt.Popup); self.popup.setObjectName("catpopup")
+        theme.style(self.popup, "QFrame#catpopup{background:{surface};border:1px solid {border_strong};}")
+        pv = QVBoxLayout(self.popup); pv.setContentsMargins(theme.SPACE[1], theme.SPACE[1], theme.SPACE[1], theme.SPACE[1])
+        pv.setSpacing(theme.SPACE[1])
         self.tree = CategoryTree(self.tax, categories_only=True)
         self.tree.setMinimumSize(300, 260)
         self.tree.itemClicked.connect(self._clicked)
         self.tree.itemActivated.connect(self._clicked)
-        self.b_new = btn("New category here...", "", 36, tip="Make a new category under the highlighted one")
+        self.b_new = sized_btn("New category here...", "", theme.CONTROL["sm"], tip="Make a new category under the highlighted one")
         self.b_new.clicked.connect(self.new_here)
         pv.addWidget(self.tree, 1); pv.addWidget(self.b_new)
         self.refresh_tree()
@@ -360,14 +416,14 @@ class ChooseCategoryDialog(QDialog):
     def __init__(self, parent, library, title, text, default=None):
         super().__init__(parent)
         self.setWindowTitle(title)
-        self.setStyleSheet(f"QDialog{{background:{theme.BG};}}")
         self.setMinimumWidth(420)
-        v = QVBoxLayout(self); v.setContentsMargins(18, 16, 18, 16); v.setSpacing(10)
-        v.addWidget(heading(title, 20)); v.addWidget(hint(text, 15))
+        S, CH = theme.SPACE, theme.CONTROL
+        v = QVBoxLayout(self); v.setContentsMargins(S[3] + S[0], S[3], S[3] + S[0], S[3]); v.setSpacing(S[2])
+        v.addWidget(heading(title, theme.FONT["h2"])); v.addWidget(hint(text, theme.FONT["body_lg"]))
         self.picker = CategoryPicker(library, default=default)
         v.addWidget(self.picker)
-        row = QHBoxLayout(); row.setSpacing(8)
-        ok = btn("OK", "primary", 44); cancel = btn("Cancel", "", 44)
+        row = QHBoxLayout(); row.setSpacing(S[1])
+        ok = sized_btn("OK", "primary", CH["md"]); cancel = sized_btn("Cancel", "", CH["md"])
         ok.clicked.connect(self.accept); cancel.clicked.connect(self.reject)
         row.addStretch(1); row.addWidget(cancel); row.addWidget(ok)
         v.addLayout(row)
@@ -393,15 +449,16 @@ class DuplicateDialog(QDialog):
     def __init__(self, parent, label, matches):
         super().__init__(parent)
         self.setWindowTitle("This word already has a sign")
-        self.setStyleSheet(f"QDialog{{background:{theme.BG};}}")
         self.setMinimumWidth(460)
         self.choice = None
-        v = QVBoxLayout(self); v.setContentsMargins(18, 16, 18, 16); v.setSpacing(10)
-        v.addWidget(heading("This word already has a sign", 20))
+        S, CH = theme.SPACE, theme.CONTROL
+        v = QVBoxLayout(self); v.setContentsMargins(S[3] + S[0], S[3], S[3] + S[0], S[3]); v.setSpacing(S[2])
+        v.addWidget(heading("This word already has a sign", theme.FONT["h2"]))
         many = len(matches) > 1
         v.addWidget(plain_label(f"There {'are' if many else 'is'} already {len(matches)} sign{'s' if many else ''} "
-                                f"for '{label}'. What is this new recording?", wrap=True, style="font-size:15px;"))
+                                f"for '{label}'. What is this new recording?", wrap=True, style="font-size:{fs_body_lg}px;"))
         self.list = QListWidget()
+        theme.style(self.list, "QListWidget{background:{surface};border:1px solid {border};border-radius:{radius_md}px;padding:4px;}")
         self.list.setMaximumHeight(140)
         for e in matches:
             n = e.takes
@@ -410,9 +467,9 @@ class DuplicateDialog(QDialog):
         self.list.setCurrentRow(0)
         self.list.setVisible(many)
         v.addWidget(self.list)
-        self.b_take = btn("Add as another example of the existing sign", "primary", 46)
-        self.b_new = btn("Add as a new variant (a different sign for the same word)", "", 46)
-        self.b_cancel = btn("Cancel", "", 40)
+        self.b_take = sized_btn("Add as another example of the existing sign", "primary", CH["lg"])
+        self.b_new = sized_btn("Add as a new variant (a different sign for the same word)", "", CH["lg"])
+        self.b_cancel = sized_btn("Cancel", "", CH["md"])
         self.b_take.clicked.connect(self._take); self.b_new.clicked.connect(self._variant); self.b_cancel.clicked.connect(self.reject)
         for b in (self.b_take, self.b_new, self.b_cancel):
             v.addWidget(b)

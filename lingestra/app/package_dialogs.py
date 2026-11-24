@@ -11,19 +11,19 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QDialog, QFileDialog, QHBoxLayout,
-                               QHeaderView, QLineEdit, QMessageBox, QProgressDialog, QRadioButton, QTableWidget,
-                               QTableWidgetItem, QVBoxLayout)
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QDialog, QFileDialog, QFrame,
+                               QHBoxLayout, QHeaderView, QLineEdit, QMessageBox, QProgressDialog, QRadioButton,
+                               QScrollArea, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from .. import packages as P
 from ..library import LibraryError
 from . import category_picker as cp
 from . import theme
+from .stage import field_height
 from .widgets import TickBox, btn, heading, hint, plain_label
 
 EXT = P.EXT
 FILTER = "Lingestra signs (*.lsign)"
-STYLE = f"QDialog{{background:{theme.BG};}}"
 SCOPES = ("signs", "node", "all")
 ACTIVATE = (("keep", "Keep the setting saved in the file"),
             ("all", "Switch all imported signs on"),
@@ -31,6 +31,7 @@ ACTIVATE = (("keep", "Keep the setting saved in the file"),
 CONFLICT = (("variant", "Add as a new variant (a different sign for the same word)"),
             ("merge_takes", "Add as examples to the existing sign"),
             ("skip", "Skip them"))
+STATUS_TONE = {"new": "success_text", "conflict": "warning_text", "duplicate": "text_muted", "dictionary": "info_text"}
 WRONG_TEXT = "That passphrase did not work. Check it and try again (or the file may be damaged)."
 
 
@@ -103,24 +104,46 @@ class _Base(QDialog):
         super().__init__(parent)
         self.lib = lib
         self.setWindowTitle(title)
-        self.setStyleSheet(STYLE)
         self.setMinimumWidth(min_width)
         self.report = None                                  # set when the work succeeded
         self.attempted = False                              # the library may have been touched (even if it failed)
         self.show_error = lambda text: cp.show_error(self, text)                       # tests replace these hooks
         self.inform = lambda title, text: QMessageBox.information(self, title, text)
         self.make_progress = lambda title, text: ProgressBox(self, title, text)
-        self.root = QVBoxLayout(self); self.root.setContentsMargins(18, 16, 18, 16); self.root.setSpacing(8)
-        self.root.addWidget(heading(title, 22))
+        # heading and the button row stay put; everything between them scrolls on a small screen
+        outer = QVBoxLayout(self); outer.setContentsMargins(24, 20, 24, 20); outer.setSpacing(16)
+        outer.addWidget(heading(title, theme.FONT["h2"]))
+        self.scroll = QScrollArea(); self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff); self.scroll.setFrameShape(QFrame.NoFrame)
+        self.body = QWidget(); self.root = QVBoxLayout(self.body)
+        self.root.setContentsMargins(0, 0, 8, 0); self.root.setSpacing(4)
+        self.scroll.setWidget(self.body); outer.addWidget(self.scroll, 1)
+        self.footer = QHBoxLayout(); self.footer.setSpacing(8); outer.addLayout(self.footer)
+
+    def _finish_layout(self, width, max_height):
+        """Default size: as tall as the content wants, but never more than max_height (the rest scrolls)."""
+        self.setMinimumHeight(360)
+        self.resize(width, max(360, min(self.body.sizeHint().height() + 150, max_height)))
 
     @staticmethod
     def _line(parent_layout, label):
-        parent_layout.addWidget(plain_label(label, style=f"font-size:14px;color:{theme.MUTED};font-weight:bold;"))
+        """Section title: a little air above it, then the bold label."""
+        parent_layout.addSpacing(12)
+        parent_layout.addWidget(plain_label(label, style="font-size:{fs_body}px;color:{text};font-weight:600;"))
+
+    @staticmethod
+    def _banner(text, kind="warning"):
+        """A note as a tinted banner (kind: warning | info)."""
+        lb = plain_label(text, wrap=True)
+        theme.style(lb, f"background:{{{kind}_tint}};color:{{{kind}_text}};border:1px solid "
+                        + ("{warning@45}" if kind == "warning" else "{primary@30}")
+                        + ";border-radius:{radius_md}px;padding:8px 12px;font-size:{fs_body}px;")
+        return lb
 
     @staticmethod
     def _password(placeholder):
-        e = QLineEdit(); e.setEchoMode(QLineEdit.Password); e.setPlaceholderText(placeholder); e.setMinimumHeight(40)
-        e.setStyleSheet("font-size:16px;")
+        e = QLineEdit(); e.setEchoMode(QLineEdit.Password); e.setPlaceholderText(placeholder)
+        field_height(e, theme.CONTROL["md"])
         return e
 
     @staticmethod
@@ -142,7 +165,7 @@ class ExportDialog(_Base):
         self.choose_file = self._pick_file                  # returns a path or '' (tests replace it)
         v = self.root
         v.addWidget(hint("Save signs, with their examples, in one file that you can give to someone else or keep as a "
-                         "copy. They can import it into their own Lingestra.", 15))
+                         "copy. They can import it into their own Lingestra.", theme.FONT["body_lg"]))
         self._line(v, "What to export")
         self.scope_group = QButtonGroup(self); self.radios = {}
         n_vis = len(self.lib.entries())
@@ -161,30 +184,32 @@ class ExportDialog(_Base):
         self.chk_dict = TickBox("Include the dictionary landmark examples"); self.chk_dict.setChecked(True)
         v.addWidget(self.chk_dict)
         v.addWidget(hint("Leave this on so the file also works on a computer that does not have the dictionary files. "
-                         "It makes the file bigger.", 13))
+                         "It makes the file bigger.", theme.FONT["caption"]))
 
         self._line(v, "Protect the file (optional)")
         self.pass1 = self._password("Passphrase (optional)")
         self.pass2 = self._password("Type the passphrase again")
         v.addWidget(self.pass1); v.addWidget(self.pass2)
-        v.addWidget(hint("Without a passphrase the file is not protected. If you set one, keep it safe: "
-                         "a forgotten passphrase cannot be recovered.", 13))
+        v.addWidget(self._banner("Without a passphrase the file is not protected. If you set one, keep it safe: "
+                                 "a forgotten passphrase cannot be recovered.", "warning"))
 
         self._line(v, "Save as")
         row = QHBoxLayout(); row.setSpacing(8)
-        self.path_edit = QLineEdit(); self.path_edit.setMinimumHeight(40); self.path_edit.setStyleSheet("font-size:15px;")
+        self.path_edit = QLineEdit(); field_height(self.path_edit, theme.CONTROL["md"])
         self.path_edit.setPlaceholderText("Choose where to save the file")
         self.path_edit.editingFinished.connect(self._normalise_path)
-        self.b_choose = btn("Choose...", "", 40); self.b_choose.clicked.connect(self.pick_file)
+        self.b_choose = btn("Choose...", "", theme.CONTROL["md"]); self.b_choose.clicked.connect(self.pick_file)
         row.addWidget(self.path_edit, 1); row.addWidget(self.b_choose)
         v.addLayout(row)
 
-        row = QHBoxLayout(); row.setSpacing(8)
-        self.b_cancel = btn("Cancel", "", 44); self.b_export = btn("Export", "primary", 44)
+        v.addStretch(1)
+        self.b_cancel = btn("Cancel", "", theme.CONTROL["md"]); self.b_export = btn("Export", "primary", theme.CONTROL["md"])
+        self.b_cancel.setAutoDefault(False); self.b_export.setDefault(True)
+        for b in (self.b_cancel, self.b_export):
+            b.setMinimumWidth(112)
         self.b_cancel.clicked.connect(self.reject); self.b_export.clicked.connect(self.export_clicked)
-        row.addStretch(1); row.addWidget(self.b_cancel); row.addWidget(self.b_export)
-        v.addLayout(row)
-        self.setMinimumHeight(self.sizeHint().height() + 60); self.resize(560, self.minimumHeight())
+        self.footer.addStretch(1); self.footer.addWidget(self.b_cancel); self.footer.addWidget(self.b_export)
+        self._finish_layout(560, 700)
 
     # ---- helpers
     def _node_ok(self, nid):
@@ -317,34 +342,40 @@ class ImportDialog(_Base):
         self.passphrase = None
         v = self.root
         v.addWidget(hint("Add signs from a file someone gave you (or a copy you made). First you see what is inside; "
-                         "nothing changes until you press Import.", 15))
+                         "nothing changes until you press Import.", theme.FONT["body_lg"]))
         row = QHBoxLayout(); row.setSpacing(8)
-        self.file_label = plain_label("No file chosen", style=f"font-size:15px;color:{theme.MUTED};", wrap=True)
-        self.b_choose = btn("Choose a file...", "", 40); self.b_choose.clicked.connect(self.pick_file)
+        self.file_label = plain_label("No file chosen", wrap=True,
+                                      style="font-size:{fs_body}px;color:{text_muted};background:{surface};"
+                                            "border:1px solid {border};border-radius:{radius_md}px;padding:0 12px;")
+        self.file_label.setMinimumHeight(theme.CONTROL["md"])
+        self.b_choose = btn("Choose a file...", "", theme.CONTROL["md"]); self.b_choose.clicked.connect(self.pick_file)
         row.addWidget(self.file_label, 1); row.addWidget(self.b_choose)
         v.addLayout(row)
 
         self.pass_box = QVBoxLayout()
-        self.pass_msg = plain_label("This file is protected by a passphrase. Type it to look inside.", wrap=True,
-                                    style="font-size:14px;")
+        self.pass_msg = self._banner("This file is protected by a passphrase. Type it to look inside.", "info")
         self.pass_edit = self._password("Passphrase")
         self.pass_edit.returnPressed.connect(self.unlock)
-        self.b_unlock = btn("Open", "primary", 40); self.b_unlock.clicked.connect(self.unlock)
+        self.b_unlock = btn("Open", "primary", theme.CONTROL["md"]); self.b_unlock.clicked.connect(self.unlock)
         prow = QHBoxLayout(); prow.setSpacing(8); prow.addWidget(self.pass_edit, 1); prow.addWidget(self.b_unlock)
         self.pass_widgets = [self.pass_msg, self.pass_edit, self.b_unlock]
         self.pass_box.addWidget(self.pass_msg); self.pass_box.addLayout(prow)
         v.addLayout(self.pass_box)
         self._show_passphrase(False)
 
-        self.summary = plain_label("", wrap=True, style="font-size:15px;")
-        v.addWidget(self.summary)
+        self.summary = plain_label("", wrap=True,
+                                   style="font-size:{fs_body}px;background:{surface_alt};border:1px solid {border};"
+                                         "border-radius:{radius_md}px;padding:12px 16px;")
+        v.addWidget(self.summary); self.summary.hide()
 
         self.table = QTableWidget(0, 3)
         self.table.setHorizontalHeaderLabels(["Word", "Category", "What happens"])
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionMode(QAbstractItemView.NoSelection)
-        self.table.verticalHeader().hide()
-        hh = self.table.horizontalHeader(); hh.setStretchLastSection(True); hh.setSectionResizeMode(0, QHeaderView.Interactive)
+        self.table.verticalHeader().hide(); self.table.verticalHeader().setDefaultSectionSize(36)
+        self.table.setAlternatingRowColors(True); self.table.setShowGrid(False)
+        theme.bind(self.table, lambda w: self._fill_items())            # status colours follow the theme
+        hh = self.table.horizontalHeader(); hh.setStretchLastSection(True); hh.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter); hh.setSectionResizeMode(0, QHeaderView.Interactive)
         self.table.setColumnWidth(0, 170); self.table.setColumnWidth(1, 200)
         self.table.setMinimumHeight(170)
         v.addWidget(self.table, 1)
@@ -354,14 +385,16 @@ class ImportDialog(_Base):
         for g in (self.act_group, self.con_group):
             g.buttonToggled.connect(lambda *_: self._options_changed())
 
-        self.note = hint("", 14); v.addWidget(self.note)
-        row = QHBoxLayout(); row.setSpacing(8)
-        self.b_cancel = btn("Cancel", "", 44); self.b_import = btn("Import", "primary", 44)
+        self.note = self._banner("", "info"); self.note.hide(); v.addWidget(self.note)
+        self.b_cancel = btn("Cancel", "", theme.CONTROL["md"]); self.b_import = btn("Import", "primary", theme.CONTROL["md"])
+        self.b_cancel.setAutoDefault(False); self.b_import.setDefault(True)
+        for b in (self.b_cancel, self.b_import):
+            b.setMinimumWidth(112)
         self.b_cancel.clicked.connect(self.reject); self.b_import.clicked.connect(self.import_clicked)
-        row.addStretch(1); row.addWidget(self.b_cancel); row.addWidget(self.b_import)
-        v.addLayout(row)
+        self.footer.addStretch(1); self.footer.addWidget(self.b_cancel); self.footer.addWidget(self.b_import)
         self._set_preview(None)
-        self.resize(700, 840)
+        self.setMinimumWidth(600); self.setMinimumHeight(420)
+        self.resize(700, 620)                          # fits a 1366 x 768 screen; the content scrolls
 
     def _radio_group(self, layout, title, options):
         self._line(layout, title)
@@ -452,7 +485,7 @@ class ImportDialog(_Base):
         self.preview = pv
         if pv is None:
             self.table.setRowCount(0)
-            self.summary.setText("" if self.path is None else "This file could not be opened.")
+            self._say_summary("" if self.path is None else "This file could not be opened.")
             if not keep_passphrase:
                 self._show_passphrase(False); self.passphrase = None
             self._update_buttons()
@@ -461,14 +494,17 @@ class ImportDialog(_Base):
             self.table.setRowCount(0)
             self._show_passphrase(True)
             self.pass_msg.setText("This file is protected by a passphrase. Type it to look inside.")
-            self.summary.setText("")
+            self._say_summary("")
             self._update_buttons()
             self.pass_edit.setFocus()
             return
         self._show_passphrase(False)
-        self.summary.setText(self.summary_text(pv))
+        self._say_summary(self.summary_text(pv))
         self._fill_items()
         self._update_buttons()
+
+    def _say_summary(self, text):
+        self.summary.setText(text); self.summary.setVisible(bool(text))
 
     # ---- the preview text and list
     @staticmethod
@@ -508,9 +544,11 @@ class ImportDialog(_Base):
             for r, it in enumerate(items):
                 path = list(it.get("path") or ())
                 cells = (str(it.get("label", "")), " > ".join(path[1:] or path), self.status_text(it.get("status", "")))
+                tone = STATUS_TONE.get(it.get("status", ""), "text")
                 for c, text in enumerate(cells):
                     cell = QTableWidgetItem(); cell.setText(text); cell.setToolTip(text)      # plain text, never rich
                     cell.setFlags(Qt.ItemIsEnabled)
+                    cell.setForeground(theme.qc(tone if c == 2 else "text"))
                     t.setItem(r, c, cell)
         finally:
             t.setUpdatesEnabled(True)
@@ -538,6 +576,7 @@ class ImportDialog(_Base):
             self.note.setText("There is nothing new in this file, so there is nothing to import.")
         else:
             self.note.setText("")
+        self.note.setVisible(bool(self.note.text()))
 
     # ---- the import itself
     def do_import(self):

@@ -7,18 +7,80 @@ Keep / Retake / Discard). All text shown here may come from the user and is plai
 from dataclasses import dataclass, field
 
 import numpy as np
-from PySide6.QtCore import QElapsedTimer, QTimer, Qt, Signal
-from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import (QButtonGroup, QComboBox, QFrame, QGridLayout, QHBoxLayout,
+from PySide6.QtCore import QElapsedTimer, QEvent, QSize, QTimer, Qt, Signal
+from PySide6.QtGui import QIcon, QKeySequence, QPixmap, QShortcut
+from PySide6.QtWidgets import (QButtonGroup, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel,
                                QLineEdit, QProgressBar, QPushButton, QStackedWidget, QVBoxLayout, QWidget)
 
 from . import theme
-from .widgets import (CameraView, SkeletonCanvas, auto_direction, btn, mirror_button, plain_label, TickBox)
+from .widgets import (CAMERA_MIN, CameraView, SkeletonCanvas, auto_direction, btn, mirror_button, plain_label, TickBox)
 
 FPS = 25.0
 GAP_FRAMES = 6            # hold on the last pose between words / loops
 MAX_CHIPS = 8
 SPEEDS = ((0.5, "Slow"), (1.0, "Normal"), (2.0, "Fast"))
+
+
+# The stage is dark in BOTH themes, so state colours drawn on it come from the dark palette
+# (the light theme's warning / success / danger text colours are for light surfaces).
+_ON_STAGE = {"warning": "warning_text", "success": "success_text", "danger": "danger_text"}
+
+
+def on_stage(color):
+    """Colour for text drawn on the dark stage. color: 'warning' | 'success' | 'danger' (readable on the stage in
+    either theme), any other colour token (used as is) or a raw colour string (passed through)."""
+    if color in _ON_STAGE:
+        return theme.tokens("dark")[_ON_STAGE[color]]
+    if color in theme.TOKEN_NAMES:
+        return theme.c(color)
+    return color or theme.c("stage_text")
+
+
+def field_height(edit, height, extra=""):
+    """Make a line edit / combo box exactly `height` px tall. (The app stylesheet gives inputs a min-height that beats
+    setMinimumHeight, so the height is set the same way: content + 2 px border + 14 px padding.) extra = more QSS."""
+    theme.style(edit, "min-height:%dpx;%s" % (height - 16, extra))
+
+
+def _bold(*buttons):
+    """One weight for a row of buttons (the app stylesheet gives each kind its own)."""
+    for b in buttons:
+        theme.style(b, "font-weight:600;")
+
+
+class _CurrentPageStack(QStackedWidget):
+    """QStackedWidget whose size hints follow the page on show only: the tall playback page must not keep the live
+    camera from shrinking to a small always-on-top window."""
+
+    def __init__(self):
+        super().__init__()
+        self.currentChanged.connect(lambda _i: self.updateGeometry())
+
+    def minimumSizeHint(self):
+        w = self.currentWidget()
+        return w.minimumSizeHint() if w is not None else super().minimumSizeHint()
+
+    def sizeHint(self):
+        w = self.currentWidget()
+        return w.sizeHint() if w is not None else super().sizeHint()
+
+
+class StageCamera(CameraView):
+    """The camera picture; a centred 'waiting' state (self.placeholder) shows until the first picture arrives."""
+
+    def __init__(self):
+        super().__init__()
+        self.placeholder = None
+        self.idle = True
+        self.on_idle_changed = None
+
+    def update_view(self, frame_bgr, lm):
+        super().update_view(frame_bgr, lm)
+        idle = frame_bgr is None and lm is None
+        if idle != self.idle:
+            self.idle = idle
+            if self.on_idle_changed:
+                self.on_idle_changed()
 
 
 @dataclass
@@ -49,7 +111,7 @@ class MainStage(QWidget):
         self._clock = QElapsedTimer()
         self._timer = QTimer(self); self._timer.setInterval(33); self._timer.timeout.connect(self._on_timer)
         lay = QVBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0)
-        self.stack = QStackedWidget(); lay.addWidget(self.stack)
+        self.stack = _CurrentPageStack(); lay.addWidget(self.stack)
         self._build_camera_page()
         self._build_skeleton_page()
         self.set_mirror(True)
@@ -72,92 +134,175 @@ class MainStage(QWidget):
     # ------------------------------------------------------------------ construction
     def _build_camera_page(self):
         page = QWidget(); g = QGridLayout(page); g.setContentsMargins(0, 0, 0, 0)
-        self.camera = CameraView(); g.addWidget(self.camera, 0, 0)
+        self.camera = StageCamera(); g.addWidget(self.camera, 0, 0)
+        self.camera.on_idle_changed = self._sync_idle
+        # centred waiting state: shown until the first camera picture arrives
+        self.idle_state = QWidget(); iv = QVBoxLayout(self.idle_state); iv.setContentsMargins(0, 0, 0, 0); iv.setSpacing(16)
+        self.idle_icon = QLabel(); self.idle_icon.setFixedSize(96, 96); self.idle_icon.setAlignment(Qt.AlignCenter)
+        theme.style(self.idle_icon, "background:{stage_text@10}; border-radius:48px;")
+        theme.bind(self.idle_icon, lambda w: w.setPixmap(theme.icon("camera", "stage_text", 48)))
+        self.idle_text = plain_label("Your camera picture will appear here.", wrap=True,
+                                     style="font-size:{fs_body_lg}px;color:{stage_text@75};")
+        self.idle_text.setAlignment(Qt.AlignCenter)
+        iv.addWidget(self.idle_icon, 0, Qt.AlignHCenter); iv.addWidget(self.idle_text)
+        self.idle_state.setMaximumWidth(400); self.idle_state.setAttribute(Qt.WA_TransparentForMouseEvents)
+        g.addWidget(self.idle_state, 0, 0, Qt.AlignCenter)
+        self.camera.placeholder = self.idle_state
+        # the mirror switch floats in the corner, inset from the stage edge (8 px grid)
+        corner = self._corner = QWidget(); cl = QHBoxLayout(corner); cl.setContentsMargins(0, 16, 16, 0)
         self.mirror_btn = mirror_button(); self.mirror_btn.toggled.connect(self._user_mirror)
-        g.addWidget(self.mirror_btn, 0, 0, Qt.AlignTop | Qt.AlignRight)
+        cl.addWidget(self.mirror_btn)
+        g.addWidget(corner, 0, 0, Qt.AlignTop | Qt.AlignRight)
         g.setRowMinimumHeight(0, 0)
         self.overlay = QFrame(); self.overlay.setObjectName("overlay")
-        self.overlay.setStyleSheet("QFrame#overlay{background:rgba(10,14,20,205);border-radius:20px;}"
-                                   "QLabel{background:transparent;}")
-        ol = QVBoxLayout(self.overlay); ol.setContentsMargins(40, 24, 40, 24)
-        self.ov_big = plain_label("", style="font-size:96px;font-weight:bold;color:#f7fafc;")
+        ol = QVBoxLayout(self.overlay); ol.setContentsMargins(40, 24, 40, 24); ol.setSpacing(12)
+        self.ov_big = plain_label("")
         self.ov_big.setAlignment(Qt.AlignCenter)
-        self.ov_sub = plain_label("", wrap=True, style="font-size:26px;color:#e2e8f0;")
+        self.ov_sub = plain_label("", wrap=True)
         self.ov_sub.setAlignment(Qt.AlignCenter)
-        row = QHBoxLayout()
-        self.ov_retry = btn("Try again", "primary", 52); self.ov_cancel = btn("Cancel", "", 52)
+        row = QHBoxLayout(); row.setSpacing(8)
+        self.ov_retry = btn("Try again", "primary", theme.CONTROL["lg"]); self.ov_cancel = btn("Cancel", "", theme.CONTROL["lg"])
         for b in (self.ov_retry, self.ov_cancel):
-            b.setStyleSheet("font-size:19px;"); row.addWidget(b)
+            b.setMinimumWidth(120); row.addWidget(b)
+        _bold(self.ov_retry, self.ov_cancel)
         self.ov_retry.clicked.connect(self.capture_retry); self.ov_cancel.clicked.connect(self.capture_cancel)
         ol.addWidget(self.ov_big); ol.addWidget(self.ov_sub); ol.addLayout(row)
         g.addWidget(self.overlay, 0, 0, Qt.AlignCenter)
         self.overlay.setMaximumWidth(640)
+        self._ov_color, self._ov_compact = "stage_text", False
+        self._ov_scale = 1.0                     # < 1 when the camera is smaller than 480 x 360 (see _fit_camera_overlays)
+        self.camera.installEventFilter(self)
+        self._style_overlay()
+        theme.bind(self.overlay, lambda w: self._style_overlay())
         self.overlay.hide()
         self.stack.addWidget(page); self.camera_page = page
+        self._sync_idle()
+
+    def _sync_idle(self):
+        ov = self.overlay.isVisibleTo(self.camera_page)
+        self.idle_state.setVisible(self.camera.idle and not ov)
+        self.mirror_btn.setVisible(not (ov and self.mirror_btn._compact))   # a small camera: the overlay card needs the room
+
+    def _style_overlay(self):
+        """(Re)apply the capture overlay look: a dark scrim card on the stage, text in the stage colours."""
+        compact = self._ov_compact
+        k = self._ov_scale
+        theme.style(self.overlay, "QFrame#overlay{background:{stage_bg@%d};border:1px solid {stage_text@16};"
+                                  "border-radius:{radius_lg}px;} QLabel{background:transparent;}" % (82 if compact else 90))
+        theme.style(self.ov_big, "font-size:%dpx;font-weight:bold;color:%s;background:transparent;"
+                    % (max(14, round((40 if compact else 110) * k)), on_stage(self._ov_color)))
+        theme.style(self.ov_sub, "font-size:%dpx;color:{stage_text};background:transparent;"
+                    % max(11, round((20 if compact else 26) * k)))
+
+    def eventFilter(self, o, ev):
+        if o is self.camera and ev.type() == QEvent.Resize:
+            self._fit_camera_overlays()
+        return False
+
+    def _fit_camera_overlays(self):
+        """Everything drawn over the camera (the capture overlay, the Mirror badge) scales down with a small camera
+        window, so the text stays readable and nothing is cut off (the full size from 480 x 360 up)."""
+        sz = self.camera.size()
+        k = max(0.5, min(1.0, sz.width() / 480.0, sz.height() / 360.0))
+        k = round(k * 20) / 20.0                                   # steps of 5 %: no restyle on every pixel
+        self.mirror_btn.set_compact(k < 0.8); self._sync_idle()
+        self._corner.layout().setContentsMargins(0, round(16 * max(k, .5)), round(16 * max(k, .5)), 0)
+        if k == self._ov_scale:
+            return
+        self._ov_scale = k
+        ol = self.overlay.layout()
+        ol.setContentsMargins(round(40 * k), round(24 * k), round(40 * k), round(24 * k)); ol.setSpacing(round(12 * k))
+        for b in (self.ov_retry, self.ov_cancel):
+            b.setMinimumWidth(round(120 * k))
+        self._style_overlay(); self._sync_overlay_heights()
+
+    def _sync_overlay_heights(self):
+        h = theme.CONTROL["md"] if self._ov_compact else theme.CONTROL["lg"]
+        self.ov_cancel.setMinimumHeight(max(30, round(h * max(self._ov_scale, .75))))
+        self.ov_retry.setMinimumHeight(max(30, round(theme.CONTROL["lg"] * max(self._ov_scale, .75))))
 
     def _build_skeleton_page(self):
-        page = QWidget(); v = QVBoxLayout(page); v.setContentsMargins(0, 0, 0, 0); v.setSpacing(8)
-        self.title = plain_label("", wrap=True, style=f"font-size:32px;font-weight:bold;color:{theme.TEXT};")
+        page = QWidget(); v = QVBoxLayout(page); v.setContentsMargins(0, 0, 0, 0); v.setSpacing(theme.SPACE[1])
+        self.title = plain_label("", wrap=True, style="font-size:32px;font-weight:bold;color:{text};")
         self.title.setMinimumHeight(44)
-        self.subtitle = plain_label("", wrap=True, style=f"font-size:16px;color:{theme.MUTED};")
-        self.chips_row = QHBoxLayout(); self.chips_row.setSpacing(6); self._chips = []
-        self.canvas = SkeletonCanvas(); self.canvas.setMinimumSize(420, 300)
+        self.subtitle = plain_label("", wrap=True, style="font-size:{fs_title}px;color:{text_muted};")
+        self.chips_row = QHBoxLayout(); self.chips_row.setSpacing(theme.SPACE[1]); self._chips = []
+        self.canvas = SkeletonCanvas(); self.canvas.setMinimumSize(*CAMERA_MIN)
         self.progress = QProgressBar(); self.progress.setRange(0, 1000); self.progress.setTextVisible(False)
         self.progress.setFixedHeight(8)
         v.addWidget(self.title); v.addWidget(self.subtitle); v.addLayout(self.chips_row)
         v.addWidget(self.canvas, 1); v.addWidget(self.progress)
 
-        # playback controls
-        self.controls = QWidget(); cv = QVBoxLayout(self.controls); cv.setContentsMargins(0, 0, 0, 0); cv.setSpacing(8)
-        c = QHBoxLayout(); c.setSpacing(8); cv.addLayout(c)
-        c2 = QHBoxLayout(); c2.setSpacing(8); cv.addLayout(c2)
-        self.play_btn = btn("Pause", "", 46); self.play_btn.setMinimumWidth(96)
+        # playback controls: one row of 40 px controls (play, speeds, repeat, take) and one with mirror + back
+        md = theme.CONTROL["md"]
+        self.controls = QWidget(); cv = QVBoxLayout(self.controls); cv.setContentsMargins(0, 0, 0, 0); cv.setSpacing(theme.SPACE[1])
+        c = QHBoxLayout(); c.setSpacing(theme.SPACE[1]); cv.addLayout(c)
+        c2 = QHBoxLayout(); c2.setSpacing(theme.SPACE[1]); cv.addLayout(c2)
+        self.play_btn = btn("Pause", "", md); self.play_btn.setMinimumWidth(96)
         self.play_btn.clicked.connect(self.toggle_play)
         c.addWidget(self.play_btn)
         self.speed_group = QButtonGroup(self); self.speed_btns = {}
         for sp, name in SPEEDS:
-            b = btn(name, "seg", 46); b.setCheckable(True); b.setChecked(sp == 1.0)
+            b = btn(name, "seg", md); b.setCheckable(True); b.setChecked(sp == 1.0)
             b.setToolTip({0.5: "Half speed", 1.0: "Normal speed", 2.0: "Double speed"}[sp])
             self.speed_group.addButton(b); self.speed_btns[sp] = b; c.addWidget(b)
             b.clicked.connect(lambda _=False, s=sp: self.set_speed(s))
         self.loop_box = TickBox("Repeat"); self.loop_box.setChecked(True); c.addWidget(self.loop_box)
-        self.take_box = QComboBox(); self.take_box.setMinimumHeight(40); self.take_box.setVisible(False)
+        self.take_box = QComboBox(); field_height(self.take_box, md); self.take_box.setVisible(False)
         self.take_box.currentIndexChanged.connect(self._on_take); c.addWidget(self.take_box)
         c.addStretch(1)
-        self.mirror_btn2 = mirror_button(); self.mirror_btn2.setStyleSheet(
-            f"QPushButton{{background:#ffffff;color:{theme.TEXT};border:1px solid #cbd5e1;border-radius:21px;padding:4px 16px;"
-            f"font-size:15px;font-weight:bold;}}QPushButton:checked{{background:{theme.GOOD};color:#ffffff;border-color:{theme.GOOD};}}")
-        from PySide6.QtGui import QIcon
-        self.mirror_btn2.setIcon(QIcon(theme.icon("mirror", 28, theme.TEXT)))
+        self.mirror_btn2 = self._playback_mirror_button()
         self.mirror_btn2.toggled.connect(self._user_mirror); c2.addWidget(self.mirror_btn2); c2.addStretch(1)
-        self.back_btn = btn("Back to camera", "good", 50, tip="Esc"); self.back_btn.setMinimumWidth(190)
+        self.back_btn = btn("Back to camera", "primary", md, tip="Esc"); self.back_btn.setMinimumWidth(190)
         self.back_btn.clicked.connect(self.go_live); c2.addWidget(self.back_btn)
         v.addWidget(self.controls)
 
-        # review bar (captured clip)
-        self.review = QWidget(); r = QHBoxLayout(self.review); r.setContentsMargins(0, 0, 0, 0); r.setSpacing(8)
+        # review bar (captured clip): name field + Keep (primary) / Try again (default) / Delete (danger outline),
+        # all the same height, width and weight
+        lg = theme.CONTROL["lg"]
+        self.review = QWidget(); r = QHBoxLayout(self.review); r.setContentsMargins(0, 0, 0, 0); r.setSpacing(theme.SPACE[1])
         self.name_edit = QLineEdit(); self.name_edit.setPlaceholderText("Type the word for this sign")
-        self.name_edit.setMaxLength(80); self.name_edit.setMinimumHeight(56)
-        self.name_edit.setStyleSheet("font-size:20px;")
+        self.name_edit.setMaxLength(80)
+        field_height(self.name_edit, lg, "font-size:{fs_title}px;")
         self.name_edit.textChanged.connect(lambda t: auto_direction(self.name_edit, t))
         self.name_edit.returnPressed.connect(self._do_keep)
-        self.b_keep = btn("Keep", "good", 56, tip="K - keep this recording")
-        self.b_retake = btn("Try again", "warn", 56, tip="T - record it again")
-        self.b_discard = btn("Delete", "danger", 56, tip="D - throw this recording away")
+        self.b_keep = btn("Keep", "primary", lg, tip="K - keep this recording")
+        self.b_retake = btn("Try again", "", lg, tip="T - record it again")
+        self.b_discard = btn("Delete", "danger", lg, tip="D - throw this recording away")
         for b in (self.b_keep, self.b_retake, self.b_discard):
-            b.setMinimumWidth(110); b.setStyleSheet("font-size:19px;")
+            b.setMinimumWidth(112)
+        _bold(self.b_keep, self.b_retake, self.b_discard)
         self.b_keep.clicked.connect(self._do_keep); self.b_retake.clicked.connect(self._do_retake)
         self.b_discard.clicked.connect(self._do_discard)
         r.addWidget(self.name_edit, 1)
         for b in (self.b_keep, self.b_retake, self.b_discard):
             r.addWidget(b)
         v.addWidget(self.review)
-        self.review_msg = plain_label("", wrap=True, style=f"color:{theme.BAD};font-size:15px;")
+        self.review_msg = plain_label("", wrap=True, style="color:{danger_text};font-size:{fs_body_lg}px;")
         v.addWidget(self.review_msg)
-        self.note = plain_label("", wrap=True, style=f"color:{theme.MUTED};font-size:14px;")
+        self.note = plain_label("", wrap=True, style="color:{text_muted};font-size:{fs_body}px;")
         v.addWidget(self.note)
         self.review.hide(); self.review_msg.hide()
         self.stack.addWidget(page); self.skeleton_page = page
+
+    @staticmethod
+    def _playback_mirror_button():
+        """The mirror switch under the playback view: a themed toggle (selected = the accent) in the control row."""
+        b = mirror_button()
+        theme.style(b, "QPushButton{background:{surface};color:{text};border:1px solid {border_strong};"
+                       "border-radius:{radius_md}px;padding:4px 16px;font-size:{fs_body}px;font-weight:600;}"
+                       "QPushButton:hover{background:{surface_hover};}"
+                       "QPushButton:checked{background:{primary_tint};color:{primary_text};border:1px solid {primary};}"
+                       "QPushButton:checked:hover{background:{primary_tint};}")
+        b.setMinimumHeight(theme.CONTROL["md"])
+        base = b.refresh
+
+        def refresh(*_):
+            base()
+            b.setIcon(QIcon(theme.icon("mirror", "primary_text" if b.isChecked() else "text", 28)))
+        b.refresh = refresh
+        b.toggled.connect(refresh); refresh()
+        return b
 
     def _update_note(self):
         self.note.setText("Your camera is still listening in the background."
@@ -168,7 +313,7 @@ class MainStage(QWidget):
         was = self.mode
         self._stop_clock()
         self.mode = "live"; self.segs = []
-        self.overlay.hide()
+        self.overlay.hide(); self._sync_idle()
         self.stack.setCurrentWidget(self.camera_page)
         if was != "live":
             self.back_to_live.emit()
@@ -180,17 +325,17 @@ class MainStage(QWidget):
         self.stack.setCurrentWidget(self.camera_page)
         self.set_overlay("", "Starting...")
 
-    def set_overlay(self, big, sub, color="#f7fafc", retry=False, compact=False):
-        """compact = small banner at the top so the signer can still see themselves while recording."""
+    def set_overlay(self, big, sub, color="stage_text", retry=False, compact=False):
+        """compact = small banner at the top so the signer can still see themselves while recording.
+        color: 'warning' | 'success' | 'danger' | a colour token | a raw colour (see on_stage)."""
+        self._ov_color, self._ov_compact = color, bool(compact)
         self.ov_big.setText(big); self.ov_big.setVisible(bool(big))
-        self.ov_big.setStyleSheet(f"font-size:{40 if compact else 110}px;font-weight:bold;color:{color};background:transparent;")
         self.ov_sub.setText(sub)
-        self.ov_sub.setStyleSheet(f"font-size:{20 if compact else 26}px;color:#e2e8f0;background:transparent;")
         self.ov_retry.setVisible(retry)
-        self.ov_cancel.setMinimumHeight(40 if compact else 52)
-        self.overlay.setStyleSheet("QFrame#overlay{background:rgba(10,14,20,%d);border-radius:20px;}" % (170 if compact else 220))
+        self._sync_overlay_heights()
+        self._style_overlay()
         self.camera_page.layout().setAlignment(self.overlay, (Qt.AlignTop | Qt.AlignHCenter) if compact else Qt.AlignCenter)
-        self.overlay.show()
+        self.overlay.show(); self._sync_idle()
 
     @property
     def camera_visible(self):
@@ -203,7 +348,7 @@ class MainStage(QWidget):
         if not self.segs:
             return
         self.mode = "playback"
-        self.overlay.hide(); self.review.hide(); self.review_msg.hide()
+        self.overlay.hide(); self._sync_idle(); self.review.hide(); self.review_msg.hide()
         self.controls.show(); self.note.show(); self._update_note()
         self.loop_box.setChecked(loop)
         self.take_box.blockSignals(True); self.take_box.clear()
@@ -222,29 +367,37 @@ class MainStage(QWidget):
         self.segs = [segment]; self.si, self.pos = 0, 0.0
         self._load_segment(); self.set_playing(True)
 
+    @staticmethod
+    def _chip_qss(on):
+        """Word chip under the title: the current word = the accent, the others = quiet and outlined."""
+        return ("padding:4px 12px;border-radius:14px;border:1px solid {primary};background:{primary};"
+                "color:{on_primary};font-weight:600;" if on else
+                "padding:4px 12px;border-radius:14px;border:1px solid {border};background:{surface_hover};"
+                "color:{text_muted};")
+
     def _build_chips(self):
+        while self.chips_row.count():                       # chips and the trailing stretch
+            self.chips_row.takeAt(0)
         for c in self._chips:
             c.setParent(None); c.deleteLater()
         self._chips = []
         if 1 < len(self.segs) <= MAX_CHIPS:
             for s in self.segs:
-                lb = plain_label(s.title, style="padding:3px 10px;border-radius:12px;background:#e2e8f0;color:#475569;")
+                lb = plain_label(s.title); lb.setProperty("on", False)
                 self.chips_row.addWidget(lb); self._chips.append(lb)
+            self.chips_row.addStretch(1)
 
     def _load_segment(self):
         seg = self.segs[self.si]
         self.canvas.set_frames(seg.frames); self.canvas.set_index(0)
         self.title.setText(seg.title); auto_direction(self.title, seg.title)
-        self.title.setStyleSheet("font-size:%dpx;font-weight:bold;color:%s;" % (32 if len(seg.title) < 36 else 21, theme.TEXT))
+        theme.style(self.title, "font-size:%dpx;font-weight:bold;color:{text};" % (32 if len(seg.title) < 36 else 21))
         sub = seg.subtitle
         if len(self.segs) > 1:
             sub = f"Sign {self.si + 1} of {len(self.segs)}" + (f"  -  {seg.subtitle}" if seg.subtitle else "")
         self.subtitle.setText(sub); self.subtitle.setVisible(bool(sub))
         for i, c in enumerate(self._chips):
-            on = i == self.si
-            c.setStyleSheet("padding:3px 10px;border-radius:12px;" + (
-                f"background:{theme.PRIMARY};color:#ffffff;font-weight:bold;" if on else
-                "background:#e2e8f0;color:#475569;"))
+            theme.style(c, self._chip_qss(i == self.si))
         self._update_progress()
 
     def set_playing(self, on):
@@ -318,7 +471,7 @@ class MainStage(QWidget):
     # ------------------------------------------------------------------ review of a captured clip
     def show_review(self, frames, title, name="", need_name=True, subtitle=""):
         self.segs = [Segment(title, frames, subtitle)]; self.mode = "review"
-        self.overlay.hide(); self.controls.hide(); self.note.hide()
+        self.overlay.hide(); self._sync_idle(); self.controls.hide(); self.note.hide()
         self.review.show(); self.name_edit.setVisible(need_name)
         self.take_box.setVisible(False)
         self.review_msg.clear(); self.review_msg.hide()

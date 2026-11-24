@@ -14,9 +14,10 @@ from ..library import LibraryError, prepare_animation
 from . import category_picker as cp
 from . import theme
 from .library_tab import GOAL_EXAMPLES, my_examples
+from .stage import field_height
 from .widgets import SkeletonCanvas, auto_direction, btn, card, heading, hint, plain_label
 
-MUTED = f"color:{theme.MUTED};font-size:14px;"
+MUTED = "color:{text_muted};font-size:{fs_caption}px;"
 MAX_CARDS = 40
 
 
@@ -34,17 +35,17 @@ class PickSignDialog(QDialog):
         super().__init__(parent)
         self.lib = library; self.chosen = None
         self.setWindowTitle("Add to an existing sign"); self.resize(460, 480)
-        self.setStyleSheet(f"QDialog{{background:{theme.BG};}}")
-        v = QVBoxLayout(self); v.setContentsMargins(18, 18, 18, 18); v.setSpacing(10)
+        self.setMinimumSize(380, 360)
+        v = QVBoxLayout(self); v.setContentsMargins(24, 24, 24, 24); v.setSpacing(12)
         v.addWidget(heading("Add to an existing sign", 20))
         v.addWidget(hint("Pick the sign that this movement is another example of:"))
         self.q = QLineEdit(); self.q.setPlaceholderText("Search..."); self.q.setClearButtonEnabled(True)
-        self.q.setMinimumHeight(44)
+        field_height(self.q, theme.CONTROL["lg"])
         self.q.textChanged.connect(self.search)
         self.list = QListWidget(); self.list.itemDoubleClicked.connect(lambda _: self.accept_current())
-        self.list.setStyleSheet("QListWidget{background:#ffffff;border:1px solid #cbd5e1;border-radius:10px;}"
-                                f"QListWidget::item{{padding:8px;}}QListWidget::item:selected{{background:{theme.PRIMARY};color:#ffffff;}}")
-        ok = btn("Add to this sign", "primary", 50); ok.clicked.connect(self.accept_current)
+        theme.style(self.list, "QListWidget{background:{surface};border:1px solid {border};border-radius:{radius_md}px;"
+                               "padding:4px;} QListWidget::item{padding:8px 12px;}")
+        ok = btn("Add to this sign", "primary", theme.CONTROL["lg"]); ok.clicked.connect(self.accept_current)
         v.addWidget(self.q); v.addWidget(self.list, 1); v.addWidget(ok)
         self.search("")
 
@@ -67,23 +68,24 @@ class PendingCard(QFrame):
         self.tab, self.id, self.arr, self.meta = tab, id_, arr, meta
         self.selected = False
         self.setObjectName("card")
-        h = QHBoxLayout(self); h.setContentsMargins(14, 14, 14, 14); h.setSpacing(14)
-        self.canvas = SkeletonCanvas(head=False); self.canvas.setFixedSize(130, 130)
+        h = QHBoxLayout(self); h.setContentsMargins(16, 16, 16, 16); h.setSpacing(16)
+        self._side = 0
+        self.canvas = SkeletonCanvas(head=False); self.canvas.setFixedSize(self.THUMB_MIN, self.THUMB_MIN)
         self.canvas.set_mirror(tab.mirror)
         anim = _anim(arr); self.canvas.set_frames(anim)
         if anim.ndim == 3 and len(anim):
             self.canvas.set_index(int(np.argmax((~np.isnan(anim[:, 25:, 0])).sum(axis=1))))
-        lcol = QVBoxLayout(); lcol.setSpacing(8)
-        lcol.addWidget(self.canvas); self.b_play = btn("Watch it", "", 42, tip="Watch this movement in the big view")
+        self.left = QWidget(); lcol = QVBoxLayout(self.left); lcol.setContentsMargins(0, 0, 0, 0); lcol.setSpacing(8)
+        lcol.addWidget(self.canvas); self.b_play = btn("Watch it", "", theme.CONTROL["md"], tip="Watch this movement in the big view")
         lcol.addWidget(self.b_play); lcol.addStretch(1)
-        h.addLayout(lcol)
-        v = QVBoxLayout(); v.setSpacing(6); h.addLayout(v, 1)
+        self.left.setFixedWidth(self.THUMB_MIN)
+        h.addWidget(self.left, 0, Qt.AlignTop)
+        v = QVBoxLayout(); v.setSpacing(8); h.addLayout(v, 1)
         when = meta.get("created")
         ts = time.strftime("%d %b, %H:%M", time.localtime(when)) if isinstance(when, (int, float)) and when > 1e9 else "earlier"
         v.addWidget(plain_label(f"Seen {ts}", style=MUTED))
-        self.name = QLineEdit(); self.name.setMaxLength(80); self.name.setMinimumHeight(44)
+        self.name = QLineEdit(); self.name.setMaxLength(80); field_height(self.name, theme.CONTROL["md"])
         self.name.setPlaceholderText("Type a name for this sign")
-        self.name.setStyleSheet("font-size:17px;")
         if meta.get("label"):
             self.name.setText(str(meta["label"]))
         self.name.textChanged.connect(self._name_changed)
@@ -92,17 +94,18 @@ class PendingCard(QFrame):
         self.picker = cp.CategoryPicker(tab.lib)               # where the new sign goes (default: My signs)
         self.picker.setToolTip("The category the new sign is put in")
         v.addWidget(plain_label("Put it in", style=MUTED)); v.addWidget(self.picker)
-        self.b_add = btn("Add as new sign", "primary", 48, size_px=17)
+        self.b_add = btn("Add as new sign", "primary", theme.CONTROL["lg"])
+        theme.style(self.b_add, "font-size:{fs_title}px;")
         self.b_add.clicked.connect(self.promote)
         v.addWidget(self.b_add)
         self.name_hint = hint("Type a name above to add it as a new sign.", 13)
         v.addWidget(self.name_hint)
         row = QHBoxLayout(); row.setSpacing(8)
-        self.b_merge = btn("Add to an existing sign", "", 42, tip="It is another example of a sign I already have")
-        self.b_discard = btn("Delete", "danger", 42)
+        self.b_merge = btn("Add to an existing sign", "", theme.CONTROL["md"], tip="It is another example of a sign I already have")
+        self.b_discard = btn("Delete", "danger", theme.CONTROL["md"])
         row.addWidget(self.b_merge, 1); row.addWidget(self.b_discard)
         v.addLayout(row)
-        self.msg = plain_label("", wrap=True, style=f"color:{theme.BAD};font-size:14px;"); self.msg.hide(); v.addWidget(self.msg)
+        self.msg = plain_label("", wrap=True, style="color:{danger_text};font-size:{fs_body}px;"); self.msg.hide(); v.addWidget(self.msg)
         self.b_play.clicked.connect(lambda: tab.play_array.emit(self.title(), _anim(self.arr)))
         self.b_merge.clicked.connect(self.merge_dialog); self.b_discard.clicked.connect(self.discard)
         if not tab.editable:
@@ -120,6 +123,16 @@ class PendingCard(QFrame):
     def title(self):
         return self.name.text().strip() or "A sign I did not know"
 
+    THUMB_MIN, THUMB_MAX = 104, 176
+
+    def resizeEvent(self, e):
+        """The picture grows with the card (a quarter of its width) instead of a fixed square."""
+        super().resizeEvent(e)
+        side = max(self.THUMB_MIN, min(self.THUMB_MAX, int(self.width() * 0.26)))
+        if side != self._side:
+            self._side = side
+            self.canvas.setFixedSize(side, side); self.left.setFixedWidth(side)
+
     def enterEvent(self, e):
         self.canvas.play(True); super().enterEvent(e)
 
@@ -130,7 +143,8 @@ class PendingCard(QFrame):
 
     def set_selected(self, on):
         self.selected = on; self.canvas.play(on)
-        self.setStyleSheet(f"QFrame#card{{border:2px solid {theme.PRIMARY};}}" if on else "")
+        # same 1 px border as every card (no layout shift): the accent colour + a tint mark the open card
+        theme.style(self, "QFrame#card{border:1px solid {primary};background:{primary_tint};}" if on else "")
 
     def mousePressEvent(self, e):
         self.tab.select_card(self); super().mousePressEvent(e)
@@ -165,59 +179,62 @@ class NewSignsTab(QWidget):
         self.cards = []; self._arr = {}; self.total = 0
         self.mirror = True
         self._saved_id = None
-        v = QVBoxLayout(self); v.setContentsMargins(0, 0, 0, 0); v.setSpacing(12)
-        v.addWidget(heading("Teach a sign", 26))
+        v = QVBoxLayout(self); v.setContentsMargins(0, 0, 0, 0); v.setSpacing(16)
+        v.addWidget(heading("Teach a sign", theme.FONT["h1"]))
 
-        hero = card(); hv = QVBoxLayout(hero); hv.setContentsMargins(18, 16, 18, 16); hv.setSpacing(10)
+        hero = card(); hv = QVBoxLayout(hero); hv.setContentsMargins(24, 20, 24, 20); hv.setSpacing(12)
         self.how = hint("1.  Type the word (you can also do it after).\n2.  Press the big button and wait for 3 - 2 - 1.\n"
                         "3.  Raise your hands and sign.  Lower your hands when you finish.", 15)
-        self.name = QLineEdit(); self.name.setMaxLength(80); self.name.setMinimumHeight(52)
-        self.name.setStyleSheet("font-size:19px;")
+        self.name = QLineEdit(); self.name.setMaxLength(80)
+        field_height(self.name, theme.CONTROL["lg"], "font-size:{fs_title}px;")
         self.name.setPlaceholderText("The word for this sign, for example: Mother")
         self.name.textChanged.connect(lambda t: auto_direction(self.name, t))
         self.name.returnPressed.connect(self._teach)
-        self.teach_btn = btn("Teach a new sign", "primary", 68, tip="Shortcut: N", icon_name="teach", size_px=22)
+        self.teach_btn = btn("Teach a new sign", "primary", 56, tip="Shortcut: N", icon_name="teach")
+        theme.style(self.teach_btn, "font-size:{fs_h2}px;")
         self.teach_btn.clicked.connect(self._teach)
-        self.status = plain_label("", wrap=True, style="font-size:15px;")
+        self.status = plain_label("", wrap=True, style="font-size:{fs_body_lg}px;")
         hv.addWidget(self.how); hv.addWidget(self.name); hv.addWidget(self.teach_btn); hv.addWidget(self.status)
         v.addWidget(hero)
         self.status.setVisible(False)
         if not editable:
             self.teach_btn.setEnabled(False); self.status.setVisible(True)
             self.status.setText("I can't save signs right now because the safe storage could not be opened.")
-            self.status.setStyleSheet(f"font-size:15px;color:{theme.BAD};")
+            theme.style(self.status, "font-size:{fs_body_lg}px;color:{danger_text};")
 
         # 'record more examples' nudge after saving a sign
-        self.nudge = card("softcard"); nv = QVBoxLayout(self.nudge); nv.setContentsMargins(18, 14, 18, 14)
-        self.nudge_text = plain_label("", wrap=True, style=f"font-size:18px;font-weight:bold;color:{theme.TEXT};")
-        nr = QHBoxLayout()
-        self.b_more = btn("Record another example", "primary", 52, size_px=17)
+        self.nudge = card("softcard"); nv = QVBoxLayout(self.nudge); nv.setContentsMargins(24, 16, 24, 16); nv.setSpacing(12)
+        self.nudge_text = plain_label("", wrap=True, style="font-size:{fs_title}px;font-weight:600;color:{text};")
+        nr = QHBoxLayout(); nr.setSpacing(8)
+        self.b_more = btn("Record another example", "primary", theme.CONTROL["lg"])
         self.b_more.clicked.connect(self._more)
-        self.b_dismiss = btn("Not now", "", 52); self.b_dismiss.clicked.connect(self.nudge.hide)
+        self.b_dismiss = btn("Not now", "", theme.CONTROL["lg"]); self.b_dismiss.clicked.connect(self.nudge.hide)
         nr.addWidget(self.b_more); nr.addWidget(self.b_dismiss); nr.addStretch(1)
         nv.addWidget(self.nudge_text); nv.addLayout(nr)
         self.nudge.hide(); v.addWidget(self.nudge)
 
-        hr = QHBoxLayout()
-        self.header = heading("", 20)
-        self.b_refresh = btn("Check for new ones", "", 40); self.b_refresh.clicked.connect(self.refresh)
-        self.b_clear = btn("Clear all", "danger", 40); self.b_clear.clicked.connect(self.clear_all)
+        hr = QHBoxLayout(); hr.setSpacing(8)
+        self.header = heading("", theme.FONT["title"])
+        self.b_refresh = btn("Check for new ones", "", theme.CONTROL["md"]); self.b_refresh.clicked.connect(self.refresh)
+        self.b_clear = btn("Clear all", "danger", theme.CONTROL["md"]); self.b_clear.clicked.connect(self.clear_all)
         self.b_clear.setToolTip("Delete every movement I saved that you have not named. Your own signs are not touched.")
         self.confirm_clear = self._ask_clear               # tests replace this
         hr.addWidget(self.header, 1); hr.addWidget(self.b_clear); hr.addWidget(self.b_refresh)
         v.addLayout(hr)
         v.addWidget(hint("While you talk, I save movements I did not recognise. Name one to add it as a new sign, "
-                         "or delete it.", 14))
+                         "or delete it.", theme.FONT["body"]))
         self.scroll = QScrollArea(); self.scroll.setWidgetResizable(True); self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.inner = QWidget(); self.cl = QVBoxLayout(self.inner); self.cl.setAlignment(Qt.AlignTop); self.cl.setSpacing(10)
-        self.cl.setContentsMargins(0, 0, 6, 0)
+        self.inner = QWidget(); self.cl = QVBoxLayout(self.inner); self.cl.setAlignment(Qt.AlignTop); self.cl.setSpacing(16)
+        self.cl.setContentsMargins(0, 0, 8, 0)
         self.scroll.setWidget(self.inner)
         self.empty = plain_label("Nothing here yet. When I see a movement I don't know while you are talking, it will "
                                  "appear here so you can name it.", wrap=True,
-                                 style=f"color:{theme.MUTED};font-size:15px;padding:10px;")
+                                 style="color:{text_muted};font-size:{fs_body_lg}px;padding:24px;"
+                                       "border:1px dashed {border_strong};border-radius:{radius_lg}px;")
+        self.empty.setAlignment(Qt.AlignCenter)
         v.addWidget(self.empty); v.addWidget(self.scroll, 1)
         v.addWidget(hint("Only the position of your hands and body is saved - never video or pictures. "
-                         "Everything stays on this computer, encrypted.", 13))
+                         "Everything stays on this computer, encrypted.", theme.FONT["caption"]))
         self.refresh()
 
     # ------------------------------------------------------------------
@@ -236,7 +253,7 @@ class NewSignsTab(QWidget):
 
     def say(self, text, err=False):
         self.status.setText(text); self.status.setVisible(bool(text))
-        self.status.setStyleSheet(f"font-size:15px;color:{theme.BAD if err else theme.GOOD};")
+        theme.style(self.status, "font-size:{fs_body_lg}px;color:%s;" % ("{danger_text}" if err else "{success_text}"))
 
     def show_saved(self, id_):
         """After a sign was saved: congratulate, and suggest recording more examples (3 is the goal)."""

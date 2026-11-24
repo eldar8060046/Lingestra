@@ -105,12 +105,23 @@ def validate_set(msg: dict):
     return key, value
 
 
+TARGET_VIA = ("pinned", "preset", "focus")
+_MAX_PRESET = 40
+
+
 def validate_target(msg: dict):
-    """-> {'origin', 'kind', 'site_enabled'} or None."""
+    """-> {'origin', 'kind', 'site_enabled'} (+ 'via', 'preset' when sent) or None.
+    Optional 'via' not one of TARGET_VIA becomes 'focus'; a non-string or over-long 'preset' is dropped."""
     origin, kind, en = msg.get("origin", ""), msg.get("kind"), msg.get("site_enabled", False)
     if not isinstance(origin, str) or kind not in TARGET_KINDS or not isinstance(en, bool):
         return None
-    return {"origin": origin[:_MAX_ORIGIN], "kind": kind, "site_enabled": en}
+    out = {"origin": origin[:_MAX_ORIGIN], "kind": kind, "site_enabled": en}
+    if "via" in msg:
+        out["via"] = msg["via"] if msg["via"] in TARGET_VIA else "focus"
+    preset = msg.get("preset")
+    if isinstance(preset, str) and 0 < len(preset) <= _MAX_PRESET:
+        out["preset"] = preset
+    return out
 
 
 # ---- builders (app -> client)

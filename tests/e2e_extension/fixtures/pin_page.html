@@ -1,0 +1,22 @@
+<!doctype html><meta charset="utf-8"><title>pin page</title>
+<!-- Boxes of several kinds for the "Pin a box" tests. Every page-side mouse/pointer/key event is counted. -->
+<style>body { font: 16px sans-serif; } .row { margin: 12px 0; } input, textarea, #plain, #ce { display: block; width: 260px; }</style>
+<div class="row"><input id="name-box" type="text" value=""></div>
+<div class="row"><input id="second" type="text" aria-label="Second box"></div>
+<div class="row"><textarea aria-label="Notes" rows="2"></textarea></div>
+<div class="row"><div id="ce" data-tid="composer" contenteditable="true" style="min-height:2em;border:1px solid #888"></div></div>
+<div class="row"><input id="pw" type="password"></div>
+<div class="row"><div id="plain">Just some text, not editable</div></div>
+<div class="row"><div id="bare-wrap"><div><span>x</span></div><div><input type="text"></div></div></div>
+<script>
+  window.__events = { click: 0, mousedown: 0, pointerdown: 0, mouseup: 0, keydown: 0, escape: 0 };
+  for (const t of ["click", "mousedown", "pointerdown", "mouseup", "keydown"]) {
+    for (const el of [document, document.body, ...document.querySelectorAll("input, textarea, #plain, #ce")]) {
+      el.addEventListener(t, (e) => { window.__events[t]++; if (e.key === "Escape") window.__events.escape++; });
+    }
+  }
+  window.__plainClicks = 0;
+  document.getElementById("plain").addEventListener("click", () => { window.__plainClicks++; });
+  window.__nameClicks = 0;
+  document.getElementById("name-box").addEventListener("click", () => { window.__nameClicks++; });
+</script>

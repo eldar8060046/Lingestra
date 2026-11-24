@@ -138,8 +138,7 @@ async function handleFrame(raw) {
       lastPreviewSent = null;
       syncPreview(); // a panel that is already asking for the camera asks again after a reconnect
       const { target } = await session.get("target");
-      send(target ? { type: "target", origin: target.origin, kind: target.kind, site_enabled: true }
-                  : { type: "target", origin: "", kind: "none", site_enabled: false });
+      send(targetMsg(target));
       break;
     }
     case "error": {
@@ -180,9 +179,19 @@ async function handleFrame(raw) {
 }
 
 // ---- target tracking ------------------------------------------------------------------------------
+// `via` (pinned | preset | focus) and `preset` (display name) are the optional Phase 4 fields of the protocol's `target`.
+const VIAS = new Set(["pinned", "preset", "focus"]);
+function targetMsg(t) {
+  if (!t) return { type: "target", origin: "", kind: "none", site_enabled: false };
+  return {
+    type: "target", origin: t.origin, kind: t.kind, site_enabled: true,
+    ...(t.via ? { via: t.via } : {}), ...(t.via === "preset" && t.preset ? { preset: t.preset } : {}),
+  };
+}
+
 async function setTarget(t) {
   await session.set({ target: t });
-  send({ type: "target", origin: t.origin, kind: t.kind, site_enabled: true });
+  send(targetMsg(t));
   broadcastPanels();
 }
 
@@ -190,7 +199,7 @@ async function clearTarget() {
   const { target } = await session.get("target");
   if (!target) return;
   await session.remove("target");
-  send({ type: "target", origin: "", kind: "none", site_enabled: false });
+  send(targetMsg(null));
   broadcastPanels();
 }
 
@@ -329,7 +338,7 @@ async function panelSnapshot() {
   const st = status || {};
   return {
     type: "snapshot", paired: !!st.paired, connected: !!st.connected, app: st.app || null,
-    target: target ? { kind: target.kind, origin: target.origin } : null,
+    target: target ? { kind: target.kind, origin: target.origin, via: target.via || "focus", preset: target.preset || "" } : null,
   };
 }
 
@@ -424,7 +433,9 @@ async function onMessage(msg, sender) {
   const fromPopup = typeof sender.url === "string" && sender.url.startsWith(api.runtime.getURL("popup/"));
   if (sender.tab && !fromPopup) { // content script
     if (msg.type === "lingestra:focus" && KINDS.has(msg.kind) && typeof sender.frameId === "number") {
-      await setTarget({ tabId: sender.tab.id, frameId: sender.frameId, origin: originOf(sender, msg.origin), kind: msg.kind });
+      const via = VIAS.has(msg.via) ? msg.via : undefined; // absent (old content script) means a plain focused field
+      const preset = via === "preset" && typeof msg.preset === "string" && msg.preset ? msg.preset.slice(0, 60) : undefined;
+      await setTarget({ tabId: sender.tab.id, frameId: sender.frameId, origin: originOf(sender, msg.origin), kind: msg.kind, via, preset });
     } else if (msg.type === "lingestra:gone") {
       const { target } = await session.get("target");
       if (target && target.tabId === sender.tab.id && target.frameId === sender.frameId) await clearTarget();

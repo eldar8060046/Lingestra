@@ -30,6 +30,18 @@
       <button id="reset-pos" type="button">Reset position</button>
     </section>
 
+    <section id="preset-section" aria-labelledby="preset-h" hidden>
+      <h2 id="preset-h">Chat box</h2>
+      <div id="preset-block" hidden>
+        <label class="check"><input id="preset-on" type="checkbox"> <span id="preset-label">Use the built-in chat box for this site</span></label>
+        <p class="hint">Lingestra types into the site's chat box even when you have not clicked it. A box you pinned comes first.</p>
+      </div>
+      <div id="pin-block" hidden>
+        <p id="pin-state" class="hint">A box is pinned on this site.</p>
+        <button id="unpin" type="button">Unpin</button>
+      </div>
+    </section>
+
     <section id="control-section" aria-labelledby="ctl-h" hidden>
       <h2 id="ctl-h">Lingestra controls</h2>
       <p id="app-status" class="hint"></p>
@@ -75,6 +87,7 @@
     </form>
   </dialog>
 
+  <script src="../content/presets.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

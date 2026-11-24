@@ -6,6 +6,11 @@ const sendBg = (msg) => api.runtime.sendMessage(msg).catch(() => ({ ok: false })
 
 let origin = null; // http(s) origin of the active tab, else null
 
+// The built-in preset (content/presets.js) of an origin's host, or null.
+function presetOf(o) {
+  try { return globalThis.__lingestraPresets ? globalThis.__lingestraPresets.forHost(new URL(o).hostname) : null; } catch (e) { return null; }
+}
+
 async function activeOrigin() {
   try {
     const [tab] = await api.tabs.query({ active: true, currentWindow: true });
@@ -15,7 +20,7 @@ async function activeOrigin() {
 }
 
 async function render() {
-  const local = await api.storage.local.get(["token", "enabledOrigins", "passwordOrigins", "port", "panelHidden"]);
+  const local = await api.storage.local.get(["token", "enabledOrigins", "passwordOrigins", "port", "panelHidden", "presetOff", "pinnedBoxes"]);
   const { status = {}, pendingCode } = await session.get(["status", "pendingCode"]);
   const paired = !!local.token;
   const connected = !!status.connected;
@@ -42,6 +47,18 @@ async function render() {
   $("panel-show").disabled = !enabled;
   $("panel-show").checked = enabled && !(local.panelHidden || {})[origin]; // on by default once the site is enabled
   $("reset-pos").disabled = !enabled;
+
+  // Chat box: the preset switch only where the site has a preset; Unpin only where a box is pinned (picking is done in the page panel).
+  const preset = origin ? presetOf(origin) : null;
+  const pinned = !!(origin && (local.pinnedBoxes || {})[origin]);
+  $("preset-block").hidden = !preset;
+  if (preset) {
+    $("preset-label").textContent = `Use the built-in ${preset.name} chat box`;
+    $("preset-on").disabled = !enabled;
+    $("preset-on").checked = !(local.presetOff || {})[origin]; // on by default
+  }
+  $("pin-block").hidden = !pinned;
+  $("preset-section").hidden = !(preset || pinned);
 
   const app = status.app;
   $("control-section").hidden = !(connected && app);
@@ -90,6 +107,18 @@ $("password").addEventListener("change", async (e) => {
 $("panel-show").addEventListener("change", async (e) => {
   if (!origin) return;
   await setOriginFlag("panelHidden", !e.target.checked);
+  render();
+});
+
+$("preset-on").addEventListener("change", async (e) => {
+  if (!origin) return;
+  await setOriginFlag("presetOff", !e.target.checked);
+  render();
+});
+
+$("unpin").addEventListener("click", async () => {
+  if (!origin) return;
+  await setOriginFlag("pinnedBoxes", false); // removes this origin's pinned box
   render();
 });
 

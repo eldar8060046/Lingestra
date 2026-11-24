@@ -3,7 +3,8 @@
  * during a web call. It exists only on a site the user enabled, only while the extension is paired and only until
  * the user hides it for that site; otherwise the only thing alive is a storage watcher.
  * It never presses Enter or sends a chat message: it only forwards the app's existing cmd/set messages through the
- * background (docs/extension_protocol.md, "Phase 3 additions"). Camera frames are painted, never stored or logged. */
+ * background (docs/extension_protocol.md, "Phase 3 additions"). "Pin a box" (Phase 4) lets the user pick one editable
+ * field of the page; its selector is stored per origin (pinnedBoxes) and never leaves the extension. Camera frames are painted, never stored or logged. */
 (function () {
   "use strict";
   const api = globalThis.browser ?? globalThis.chrome;
@@ -16,6 +17,8 @@
   const MARGIN = 16;
   const STATUS_TEXT = { ready: "Ready", listening: "Listening", unsure: "Not sure yet", sending: "Sending" };
   const KIND_TEXT = { input: "a text box", textarea: "a text box", contenteditable: "a chat box", password: "a password box" };
+  const PICK_EVENTS = ["pointerdown", "pointerup", "mousedown", "mouseup", "click", "dblclick", "auxclick", "contextmenu", "touchstart", "touchend"];
+  const PICK_HELP = "Click the box you want Lingestra to type into. Press Esc to cancel.";
   const POLICY = [["off", "Don't copy"], ["auto", "Copy automatically"], ["manual", "Only when I press Send now"]];
   const DELIVERY = [["clipboard", "Clipboard"], ["browser", "Browser chat box"]];
   const META = [["off", "Off"], ["newline", "On a new line"], ["inline", "On the same line"]];
@@ -29,6 +32,8 @@
   let lastWant = null;
   let observer = null, hostObserver = null, layoutFrame = 0, sugKey = "";
   let canvasW = 0, canvasH = 0;
+  // pinned box (Phase 4): the stored selector of this origin, whether password typing is allowed here, the pick mode
+  let pinSel = null, passwordOn = false, picking = null, pinMsg = "";
   // browser camera (content/camera.js): the capture controller exists only once the camera is wanted
   let capture = null;
   let camSuppress = false;    // the user turned it off / it failed: stay off until the background drops the ownership
@@ -84,11 +89,15 @@
     .row { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0; }
     .row > button { flex: 1 1 40%; }
     .row > button.wide { flex: 1 1 100%; }
+    .pinrow { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0; }
+    .pinrow > button { flex: 1 1 40%; }
     .more-btn { width: 100%; text-align: left; }
     .primary { background: #ffd23f; color: #111; border-color: #ffd23f; font-weight: 700; }
     .primary:hover { background: #ffe17a; }
     .pick { background: #1d4ed8; border-color: #8fb0ff; font-weight: 700; }
     .pick:hover { background: #2a5fe6; }
+    .pickbox { position: fixed; pointer-events: none; border: 3px solid #ffd23f; border-radius: 4px; background: rgba(255,210,63,.18);
+      box-shadow: 0 0 0 2px #0f1419; z-index: 1; }
     select { width: 100%; background: #1f2933; }
     label { display: block; font-weight: 600; margin: 8px 0 2px; }
     .dot { display: inline-block; width: 12px; height: 12px; border-radius: 50%; background: #ff6b6b; margin-right: 8px; vertical-align: -1px; }
@@ -204,7 +213,16 @@
       layoutSoon();
     });
 
-    const body = h("div", { class: "body" }, conn, target, offline,
+    // Pinned box: always shown (the pick works even while the app is not connected). Own classes, no `.row`/`.switch`.
+    const pinText = h("p", { class: "small pinstate" });
+    const pinBtn = h("button", { type: "button", class: "pinbtn", text: "Pin a box" });
+    const unpinBtn = h("button", { type: "button", class: "unpinbtn", text: "Unpin", hidden: "" });
+    const pinNote = h("p", { class: "small pinnote", role: "status", hidden: "" });
+    pinBtn.addEventListener("click", () => (picking ? stopPick() : startPick()));
+    unpinBtn.addEventListener("click", () => { stopPick(); pinMsg = "Unpinned."; savePref("pinnedBoxes", null); });
+    const pin = h("div", { class: "pin" }, pinText, h("div", { class: "pinrow" }, pinBtn, unpinBtn), pinNote);
+
+    const body = h("div", { class: "body" }, conn, target, offline, pin,
       h("div", { class: "ctl" },
         h("h2", { text: "Sentence so far" }), sentence, appStatus, sugBox, actions, live, canvas, mirror,
         h("div", { class: "row" }, moreBtn), more));
@@ -220,7 +238,7 @@
 
     root.append(style, panel);
     ui = { panel, grip, collapse, body, more, moreBtn, dot, connText, target, offline, ctl: body.querySelector(".ctl"), sentence, appStatus, sugBox, sugRow,
-      sel, submit, cam, camNote, live, canvas, mirror, camChip, bcam, bcamNote, bcamStatus, camMsgEl };
+      pinText, pinBtn, unpinBtn, pinNote, sel, submit, cam, camNote, live, canvas, mirror, camChip, bcam, bcamNote, bcamStatus, camMsgEl };
     window.__lingestraPanelHost = host; // the target tracker ignores focus that lands inside the panel
     window.__lingestraPanel = { host, root, ui, state: () => ({ active, collapsed, pos, userPreview, snap }), camera: () => (capture ? capture.info() : null) }; // isolated world only
   }
@@ -283,15 +301,34 @@
   }
 
   // ---- state -> UI ----------------------------------------------------------------------------------------------
+  function targetText() {
+    const t = snap && snap.target;
+    if (!t) return "Click a text box on this page first";
+    if (t.via === "pinned") return `Typing into your pinned box on ${location.host}`;
+    if (t.via === "preset" && t.preset) return `Typing into the ${t.preset} chat box`;
+    return `Typing into ${KIND_TEXT[t.kind] || "a field"} on ${location.host}`;
+  }
+
+  function renderPin() {
+    if (!ui) return;
+    const T = window.__lingestraTarget;
+    ui.pinText.textContent = !pinSel ? "No box pinned. Lingestra types into the box you last clicked."
+      : T && T.queryPinned(pinSel) ? "A box is pinned on this site." : "A box is pinned on this site, but it is not on this page right now.";
+    ui.unpinBtn.hidden = !pinSel;
+    ui.pinBtn.textContent = picking ? "Cancel" : "Pin a box";
+    ui.pinBtn.setAttribute("aria-pressed", picking ? "true" : "false");
+    ui.pinNote.textContent = picking ? (pinMsg || PICK_HELP) : pinMsg;
+    ui.pinNote.hidden = !ui.pinNote.textContent;
+  }
+
   function render() {
     if (!ui) return;
     const app = snap && snap.connected ? snap.app : null;
     ui.dot.classList.toggle("on", !!(snap && snap.connected));
     ui.connText.textContent = snap && snap.connected ? "Connected to Lingestra" : "Not connected to Lingestra";
-    ui.target.textContent = snap && snap.connected
-      ? (snap.target ? `Typing into ${KIND_TEXT[snap.target.kind] || "a field"} on ${location.host}` : "Click a text box on this page first")
-      : "";
+    ui.target.textContent = snap && snap.connected ? targetText() : "";
     ui.target.hidden = !(snap && snap.connected);
+    renderPin();
     ui.offline.hidden = !!app;
     ui.ctl.hidden = !app;
     ui.camChip.hidden = !(capture && capture.live());
@@ -346,6 +383,66 @@
     ui.mirror.setAttribute("aria-checked", app.mirror === true ? "true" : "false");
     ui.canvas.classList.toggle("flip", browser && app.mirror === true);
     layoutSoon();
+  }
+
+  // ---- pick mode: choose the box to pin -------------------------------------------------------------------------
+  // While picking, the editable field under the pointer is outlined and the next click chooses it. The click (and the
+  // events around it) are swallowed in the capture phase so the page never reacts. Esc cancels. Events that land on the
+  // panel itself are left alone so its Cancel button works.
+  function startPick() {
+    if (picking || !ui) return;
+    const overlay = h("div", { class: "pickbox", hidden: "" });
+    root.append(overlay);
+    const st = { overlay, found: null };
+    const fromPanel = (ev) => ev.composedPath().includes(host);
+    const pickable = (ev) => { const n = ev.composedPath()[0]; return n && n.nodeType === 1 ? window.__lingestraTarget.fromNode(n) : null; };
+    const place = () => {
+      const f = st.found;
+      if (!f || !f.el.isConnected) { overlay.hidden = true; return; }
+      const r = f.el.getBoundingClientRect();
+      Object.assign(overlay.style, { left: r.left - 3 + "px", top: r.top - 3 + "px", width: r.width + "px", height: r.height + "px" });
+      overlay.hidden = false;
+    };
+    const onMove = (ev) => { st.found = fromPanel(ev) ? null : pickable(ev); place(); };
+    const onKey = (ev) => {
+      if (ev.key !== "Escape") return;
+      ev.preventDefault(); ev.stopImmediatePropagation();
+      stopPick();
+    };
+    const onSwallow = (ev) => {
+      if (fromPanel(ev)) return;
+      ev.preventDefault(); ev.stopImmediatePropagation();
+      if (ev.type === "click") choosePick(pickable(ev));
+    };
+    const on = [["pointermove", onMove], ["mousemove", onMove], ["keydown", onKey], ["scroll", place], ["resize", place],
+      ...PICK_EVENTS.map((t) => [t, onSwallow])];
+    for (const [t, fn] of on) window.addEventListener(t, fn, { capture: true, passive: false });
+    picking = { overlay, off: () => { for (const [t, fn] of on) window.removeEventListener(t, fn, { capture: true }); } };
+    pinMsg = "";
+    renderPin();
+  }
+
+  function stopPick() {
+    if (!picking) return;
+    picking.off();
+    picking.overlay.remove();
+    picking = null;
+    renderPin();
+  }
+
+  function choosePick(found) {
+    const T = window.__lingestraTarget;
+    if (!found) { pinMsg = "That is not a text box. Click a box you can type in, or press Esc."; renderPin(); return; }
+    if (found.kind === "password" && !passwordOn) {
+      pinMsg = "Password boxes can only be pinned after you allow typing into password fields on this site (Lingestra icon).";
+      renderPin();
+      return;
+    }
+    const sel = T.selectorFor(found.el);
+    if (!sel) { pinMsg = "This box cannot be pinned (it is inside a protected part of the page)."; renderPin(); return; }
+    pinMsg = "Pinned. Lingestra will type into this box.";
+    savePref("pinnedBoxes", sel); // the storage watcher updates pinSel and the display
+    stopPick();
   }
 
   // ---- camera preview -----------------------------------------------------------------------------------------------
@@ -578,6 +675,7 @@
 
   function stop() {
     if (!active) return;
+    stopPick();
     userPreview = false;
     syncPreview(); // tell the background first: no camera for a panel that is gone
     const camOwner = !!(snap && snap.camera_role === "owner");
@@ -621,8 +719,19 @@
 
   const KEYS = ["enabledOrigins", "pairedFlag", "panelHidden", "panelPos", "panelCollapsed"];
   const load = () => api.storage.local.get(KEYS).then(apply, () => {});
+  // pin state is read separately so a pin change never re-runs the position / visibility logic of apply()
+  const PIN_KEYS = ["pinnedBoxes", "passwordOrigins"];
+  const loadPin = () => api.storage.local.get(PIN_KEYS).then((items) => {
+    const pin = items.pinnedBoxes && items.pinnedBoxes[origin];
+    pinSel = typeof pin === "string" && pin ? pin : null;
+    passwordOn = !!(items.passwordOrigins && items.passwordOrigins[origin]);
+    renderPin();
+  }, () => {});
   api.storage.onChanged.addListener((changes, area) => {
-    if (area === "local" && KEYS.some((k) => changes[k])) load();
+    if (area !== "local") return;
+    if (KEYS.some((k) => changes[k])) load();
+    if (PIN_KEYS.some((k) => changes[k])) loadPin();
   });
   load();
+  loadPin();
 })();

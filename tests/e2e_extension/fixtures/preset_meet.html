@@ -1,0 +1,22 @@
+<!doctype html><meta charset="utf-8"><title>fake Meet chat</title>
+<!-- Stands in for meet.google.com (served through Playwright routing). The chat send button has no "send" label,
+     is no submit button and Enter does nothing, so only the preset's own send selector can find it. -->
+<input id="other" type="text" aria-label="Other field">
+<input id="mine" type="text" data-tid="my-own-box">
+<div id="log"></div>
+<div class="composer">
+  <textarea aria-label="Send a message" rows="2" cols="30"></textarea>
+  <button type="button" jsname="SoqoBf" aria-label="Post" disabled>&#9654;</button>
+</div>
+<script>
+  window.__msgs = []; window.__enter = 0;
+  const f = document.querySelector("textarea"), b = document.querySelector("button"), log = document.getElementById("log");
+  f.addEventListener("keydown", (e) => { if (e.key === "Enter") window.__enter++; });
+  f.addEventListener("input", () => { setTimeout(() => { b.disabled = !f.value.trim(); }, 60); });
+  b.addEventListener("click", () => {
+    const v = f.value; if (!v.trim()) return;
+    window.__msgs.push(v);
+    const d = document.createElement("div"); d.textContent = v; log.appendChild(d);
+    f.value = ""; b.disabled = true;
+  });
+</script>

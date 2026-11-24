@@ -310,8 +310,24 @@
     return null;
   }
 
+  // The control for a site preset's send-button selectors (tried before the generic search), or null. Same usability
+  // rules as the generic search; invalid selectors are skipped.
+  function findPresetControl(field, selectors, { includeDisabled }) {
+    for (const sel of selectors || []) {
+      let list;
+      try { list = field.ownerDocument.querySelectorAll(sel); } catch (e) { continue; }
+      for (const b of list) {
+        if (b === field || field.contains(b) || b.contains(field) || b.getClientRects().length === 0) continue;
+        if (includeDisabled || !isDisabled(b)) return b;
+      }
+    }
+    return null;
+  }
+
+  const findControl = (field, selectors, o) => findPresetControl(field, selectors, o) || findSendControl(field, o);
+
   // Press Send for an already verified insertion. Resolves true only if the inserted text left the field.
-  async function submitMessage(el, kind, body) {
+  async function submitMessage(el, kind, body, sendSelectors) {
     if (submitting) return false;
     submitting = true;
     try {
@@ -325,9 +341,9 @@
       const handled = pressEnter(el);                                   // (a) Enter, full key sequence
       if (await waitUntil(cleared, handled ? KEY_HANDLED_WAIT_MS : KEY_WAIT_MS)) return true;
 
-      let ctl = findSendControl(el, { includeDisabled: false });        // (b) click the nearest send control
-      if (!ctl && findSendControl(el, { includeDisabled: true })) {
-        await waitUntil(() => { ctl = findSendControl(el, { includeDisabled: false }); return !!ctl; }, ENABLE_WAIT_MS);
+      let ctl = findControl(el, sendSelectors, { includeDisabled: false }); // (b) click the send control (preset's first)
+      if (!ctl && findControl(el, sendSelectors, { includeDisabled: true })) {
+        await waitUntil(() => { ctl = findControl(el, sendSelectors, { includeDisabled: false }); return !!ctl; }, ENABLE_WAIT_MS);
       }
       if (ctl && !isDisabled(ctl)) {
         ctl.click();
@@ -348,7 +364,8 @@
 
   /* insert(text, opts): opts.target (Element, default the focused editable), opts.allowPassword (bool),
    * opts.methods (array subset/order of METHODS, for tests), opts.submit (bool, default false: press Send after a
-   * verified insertion). Resolves {ok, method, verified, error?}, plus `submitted` only when opts.submit is true. */
+   * verified insertion), opts.sendSelectors (array of CSS selectors of a site preset's send button, tried before the
+   * generic search). Resolves {ok, method, verified, error?}, plus `submitted` only when opts.submit is true. */
   async function insert(text, opts) {
     opts = opts || {};
     if (typeof text !== "string") return fail("bad_text");
@@ -376,7 +393,7 @@
         const res = { ok: true, method, verified: true };
         if (wantSubmit) {
           // only after verification, never in a password field, never for blank text
-          res.submitted = kind !== "password" && body.trim() !== "" ? await submitMessage(el, kind, body) : false;
+          res.submitted = kind !== "password" && body.trim() !== "" ? await submitMessage(el, kind, body, opts.sendSelectors) : false;
         }
         return res;
       }

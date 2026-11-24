@@ -208,3 +208,32 @@ def test_state_carries_mirror_default_on_and_strict_bool():
     assert P.state()["mirror"] is True                      # the app's Mirror setting defaults to on
     assert P.state(mirror=False)["mirror"] is False and P.state(mirror=True)["mirror"] is True
     assert P.state(mirror="yes")["mirror"] is False and P.state(mirror=1)["mirror"] is False
+
+
+def test_validate_target_accepts_via_and_preset():
+    base = {"origin": "https://meet.google.com", "kind": "textarea", "site_enabled": True}
+    assert P.validate_target({**base, "via": "pinned"})["via"] == "pinned"
+    assert P.validate_target({**base, "via": "preset", "preset": "Google Meet"}) == {
+        **base, "via": "preset", "preset": "Google Meet"}
+    assert P.validate_target({**base, "via": "focus"})["via"] == "focus"
+    assert P.validate_target({**base, "preset": "x" * 40})["preset"] == "x" * 40      # 40 is still fine
+
+
+def test_validate_target_invalid_via_becomes_focus_and_never_crashes():
+    base = {"origin": "https://a.b", "kind": "input", "site_enabled": True}
+    for bad in ("bogus", "", None, 3, ["pinned"], {"v": "preset"}):
+        out = P.validate_target({**base, "via": bad})
+        assert out is not None and out["via"] == "focus", bad
+
+
+def test_validate_target_drops_bad_or_long_preset():
+    base = {"origin": "https://a.b", "kind": "input", "site_enabled": True}
+    for bad in ("x" * 41, 5, None, ["Meet"], {"n": "Meet"}, ""):
+        out = P.validate_target({**base, "preset": bad})
+        assert out is not None and "preset" not in out, bad
+    assert "via" not in P.validate_target({**base, "preset": "x" * 41})   # dropping preset does not invent via
+
+
+def test_validate_target_missing_new_fields_keeps_the_old_shape():
+    out = P.validate_target({"origin": "https://a.b", "kind": "input", "site_enabled": True})
+    assert out == {"origin": "https://a.b", "kind": "input", "site_enabled": True}   # no via, no preset

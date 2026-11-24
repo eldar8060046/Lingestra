@@ -5,7 +5,7 @@ MIRROR MODE is display-only. Every drawing helper here takes a `mirror` flag tha
 painting; the landmark arrays themselves (which the recogniser sees) are never modified."""
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (QAbstractButton, QCheckBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
                                QToolButton, QVBoxLayout, QWidget)
 
@@ -19,8 +19,9 @@ _HAND = [(0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7), (7, 8), (0, 9),
 BONES = _ARMS + [(a + 25, b + 25) for a, b in _HAND] + [(a + 46, b + 46) for a, b in _HAND]
 
 
-def draw_skeleton(p: QPainter, lm, w, h, color=QColor("#4fd1c5"), width=2, radius=2.5):
-    """Draw landmarks given in 0..1 coordinates onto a w x h area (NaN points skipped)."""
+def draw_skeleton(p: QPainter, lm, w, h, color=None, width=2, radius=2.5):
+    """Draw landmarks given in 0..1 coordinates onto a w x h area (NaN points skipped). color: body colour override
+    (default: the skeleton_body token of the active theme)."""
     lm = np.asarray(lm, float)
     ok = ~np.isnan(lm[:, :2]).any(axis=1)
     xy = np.nan_to_num(lm[:, :2]) * np.array([w, h])
@@ -31,7 +32,7 @@ def plain_label(text="", wrap=False, style="") -> QLabel:
     """QLabel that never interprets its text as HTML (all user-provided strings go through this)."""
     lb = QLabel(); lb.setTextFormat(Qt.PlainText); lb.setText(text)
     lb.setWordWrap(wrap)
-    lb.setStyleSheet("background:transparent;" + style)
+    theme.style(lb, "background:transparent;" + style)      # {token} placeholders follow the theme; raw QSS still works
     return lb
 
 
@@ -45,22 +46,26 @@ def auto_direction(widget, text: str):
     widget.setLayoutDirection(Qt.RightToLeft if has_rtl(text) else Qt.LeftToRight)
 
 
-HEAD = QColor("#cbd5e0")
-
-
-def _paint(p, xy, ok, width, radius, head=False, body=QColor("#4fd1c5"), hand=QColor("#90cdf4")):
-    """Draw a stick figure from pixel coordinates xy (N,2) with validity mask ok."""
+def _paint(p, xy, ok, width, radius, head=False, body=None, hand=None):
+    """Draw a stick figure from pixel coordinates xy (N,2) with validity mask ok. Colours come from the theme
+    (body, left hand, right hand, head); body / hand override the body colour / both hands."""
+    body = QColor(body) if body is not None else theme.qc("skeleton_body")
+    left = QColor(hand) if hand is not None else theme.qc("skeleton_left")
+    right = QColor(hand) if hand is not None else theme.qc("skeleton_right")
     pt = lambda i: QPointF(float(xy[i, 0]), float(xy[i, 1]))
+    n_arm, n_hand = len(_ARMS), len(_HAND)
     for k, (a, b) in enumerate(BONES):
         if ok[a] and ok[b]:
-            p.setPen(QPen(body if k < len(_ARMS) else hand, width, Qt.SolidLine, Qt.RoundCap))
+            col = body if k < n_arm else left if k < n_arm + n_hand else right
+            p.setPen(QPen(col, width, Qt.SolidLine, Qt.RoundCap))
             p.drawLine(pt(a), pt(b))
     if head and ok[0] and ok[11] and ok[12]:
         r = float(np.hypot(*(xy[11] - xy[12]))) * 0.32
-        p.setPen(QPen(HEAD, width)); p.setBrush(Qt.NoBrush); p.drawEllipse(pt(0), r, r)
-    p.setBrush(QColor("#f6ad55")); p.setPen(Qt.NoPen)
+        p.setPen(QPen(theme.qc("skeleton_head"), width)); p.setBrush(Qt.NoBrush); p.drawEllipse(pt(0), r, r)
+    p.setPen(Qt.NoPen)
     for i in range(25, len(xy)):
         if ok[i]:
+            p.setBrush((left if i < 46 else right).lighter(125))
             p.drawEllipse(pt(i), radius, radius)
 
 
@@ -76,6 +81,7 @@ class SkeletonCanvas(QWidget):
         self.mirror = False          # display-only flip, like looking in a mirror
         self._box = (0.0, 0.0, 1.0, 1.0)
         self._timer = None; self.pos = 0.0
+        theme.bind(self, lambda w: w.update())
 
     def set_mirror(self, on):
         on = bool(on)
@@ -121,9 +127,9 @@ class SkeletonCanvas(QWidget):
 
     def paintEvent(self, e):
         p = QPainter(self); p.setRenderHint(QPainter.Antialiasing)
-        path = QPainterPath(); path.addRoundedRect(QRectF(self.rect()), 14, 14)
+        path = QPainterPath(); path.addRoundedRect(QRectF(self.rect()), theme.RADIUS["lg"], theme.RADIUS["lg"])
         p.setClipPath(path)
-        p.fillRect(self.rect(), QColor(theme.SCREEN))
+        p.fillRect(self.rect(), theme.qc("stage_bg"))
         if self.frames is None or not len(self.frames):
             return
         x0, y0, bw, bh = self._box
@@ -136,7 +142,8 @@ class SkeletonCanvas(QWidget):
         xy = np.nan_to_num(xy)
         if self.mirror:
             xy[:, 0] = W - xy[:, 0]
-        _paint(p, xy, ok, width=max(2.0, min(W, H) / 110), radius=max(2.5, min(W, H) / 120),
+        side = min(W, H)          # fine strokes: grow with the canvas but stay slim
+        _paint(p, xy, ok, width=min(4.0, max(1.6, side / 150)), radius=min(4.2, max(2.0, side / 130)),
                head=self.head)
         p.end()
 
@@ -144,20 +151,28 @@ class SkeletonCanvas(QWidget):
         return QSize(320, 320)
 
 
+CAMERA_MIN = (240, 180)
+
+
 class CameraView(QLabel):
     """Shows the latest frame (or a dark canvas) with the landmark overlay on top."""
 
     def __init__(self):
         super().__init__()
-        self.setMinimumSize(480, 360)
+        self.setMinimumSize(*CAMERA_MIN)             # 4:3; small enough for a tiny always-on-top camera window
         self.setAlignment(Qt.AlignCenter)
-        self.setStyleSheet(f"background:{theme.SCREEN}; border-radius:16px;")
         self._pm = None
         self._last = (None, None)
         # Selfie/mirror view like meeting apps. DISPLAY ONLY: the recogniser always receives the
         # un-mirrored landmarks (the model was trained on un-mirrored videos; mirroring its input
         # would swap left/right hands).
         self.mirror = True
+        theme.style(self, "background:{stage_bg}; border-radius:{radius_lg}px;")
+        theme.bind(self, lambda w: w._retheme())
+
+    def _retheme(self):
+        if self._last[0] is not None or self._last[1] is not None:
+            self.update_view(*self._last)
 
     def set_mirror(self, on):
         self.mirror = bool(on)
@@ -177,7 +192,7 @@ class CameraView(QLabel):
             img = QImage(f.data, w, h, 3 * w, QImage.Format_RGB888).copy()
         else:
             w, h = 640, 480
-            img = QImage(w, h, QImage.Format_RGB888); img.fill(QColor(theme.SCREEN))
+            img = QImage(w, h, QImage.Format_RGB888); img.fill(theme.qc("stage_bg"))
         p = QPainter(img); p.setRenderHint(QPainter.Antialiasing)
         if lm is not None:
             draw_skeleton(p, lm, w, h, width=max(2, w // 300), radius=max(2.5, w / 250))
@@ -195,7 +210,7 @@ class CameraView(QLabel):
 
 def skeleton_thumbnail(frames, size=56, mirror=False) -> QPixmap:
     """Tiny icon: the most-detected frame of a clip, scaled to fit its own bounding box."""
-    pm = QPixmap(size, size); pm.fill(QColor("#10141a"))
+    pm = QPixmap(size, size); pm.fill(theme.qc("stage_bg"))
     frames = np.asarray(frames, float)
     if frames.ndim != 3 or len(frames) == 0:
         return pm
@@ -216,7 +231,7 @@ def skeleton_thumbnail(frames, size=56, mirror=False) -> QPixmap:
 def frame_pixmap(frame, w, h, head=True, mirror=False) -> QPixmap:
     """Render ONE (67,3) landmark frame as a skeleton icon (bounding box fitted, aspect kept).
     mirror=True flips it left<->right (display only)."""
-    pm = QPixmap(w, h); pm.fill(QColor(theme.SCREEN))
+    pm = QPixmap(w, h); pm.fill(theme.qc("stage_bg"))
     f = np.asarray(frame, np.float32)
     ok = ~np.isnan(f[:, :2]).any(axis=1)
     if ok.sum() < 3:
@@ -236,18 +251,28 @@ def frame_pixmap(frame, w, h, head=True, mirror=False) -> QPixmap:
 
 
 # ---------------------------------------------------------------------------- friendly building blocks
-def btn(text, kind="", height=48, tip="", icon_name=None, size_px=None) -> QPushButton:
-    """Rounded button. kind: '' | primary | good | warn | danger | chip | seg | link."""
+_FILLED_KINDS = ("primary", "good", "warn")
+
+
+def _btn_icon(b):
+    """(Re)draw a button's icon in the colour its kind needs on the active theme."""
+    name = getattr(b, "_icon_name", None)
+    if name:
+        b.setIcon(QIcon(theme.icon(name, "on_primary" if b.property("kind") in _FILLED_KINDS else "text", 28)))
+
+
+def btn(text, kind="", height=None, tip="", icon_name=None, size_px=None) -> QPushButton:
+    """Rounded button. kind: '' | primary | good | warn | danger | chip | seg | link. height defaults to CONTROL['md']."""
     b = QPushButton(text)
     if kind:
         b.setProperty("kind", kind)
-    b.setMinimumHeight(height); b.setCursor(Qt.PointingHandCursor)
+    b.setMinimumHeight(height or theme.CONTROL["md"]); b.setCursor(Qt.PointingHandCursor)
     if tip:
         b.setToolTip(tip)
     if icon_name:
-        from PySide6.QtGui import QIcon
-        b.setIcon(QIcon(theme.icon(icon_name, 28, "#ffffff" if kind in ("primary", "good", "warn") else theme.TEXT)))
+        b._icon_name = icon_name
         b.setIconSize(QSize(24, 24))
+        theme.bind(b, _btn_icon)
     if size_px:
         b.setStyleSheet(f"font-size:{size_px}px;")
     return b
@@ -255,6 +280,7 @@ def btn(text, kind="", height=48, tip="", icon_name=None, size_px=None) -> QPush
 
 def set_kind(b, kind):
     b.setProperty("kind", kind); b.style().unpolish(b); b.style().polish(b)
+    _btn_icon(b)
 
 
 def card(name="card") -> QFrame:
@@ -262,56 +288,70 @@ def card(name="card") -> QFrame:
     return f
 
 
-def heading(text, px=22, color=theme.TEXT) -> QLabel:
-    return plain_label(text, wrap=True, style=f"font-size:{px}px;font-weight:bold;color:{color};")
+def heading(text, px=22, color=None) -> QLabel:
+    """Bold title label. color: a colour token (default 'text') or a raw colour string."""
+    col = "{" + (color or "text") + "}" if (color or "text") in theme.TOKEN_NAMES else color
+    return plain_label(text, wrap=True, style=f"font-size:{px}px;font-weight:bold;color:{col};")
 
 
 def hint(text, px=14) -> QLabel:
-    return plain_label(text, wrap=True, style=f"font-size:{px}px;color:{theme.MUTED};")
+    return plain_label(text, wrap=True, style=f"font-size:{px}px;color:{{text_muted}};")
 
 
 class Switch(QAbstractButton):
-    """On/off switch (checkable). Use with a text label next to it."""
+    """On/off switch (checkable). Use with a text label next to it. On = the accent colour."""
 
     def __init__(self, checked=False, parent=None):
         super().__init__(parent)
         self.setCheckable(True); self.setChecked(checked); self.setCursor(Qt.PointingHandCursor)
         self.setFixedSize(56, 32); self.setFocusPolicy(Qt.StrongFocus)
+        theme.bind(self, lambda w: w.update())
 
     def paintEvent(self, e):
         p = QPainter(self); p.setRenderHint(QPainter.Antialiasing)
         on = self.isChecked()
         p.setPen(Qt.NoPen)
-        col = QColor(theme.GOOD if on else "#cbd5e1")
+        if on:
+            col = theme.qc("primary_hover" if self.underMouse() else "primary")
+        else:
+            col = theme.qc("text_faint" if self.underMouse() else "border_strong")
+        knob = theme.qc("on_primary")
         if not self.isEnabled():
-            col.setAlpha(110)
+            col.setAlpha(110); knob.setAlpha(200)
         p.setBrush(col); p.drawRoundedRect(QRectF(0, 2, 56, 28), 14, 14)
-        p.setBrush(QColor("#ffffff")); p.drawEllipse(QPointF(42 if on else 14, 16), 11, 11)
+        p.setBrush(knob); p.drawEllipse(QPointF(42 if on else 14, 16), 11, 11)
         if self.hasFocus():
-            p.setBrush(Qt.NoBrush); p.setPen(QPen(QColor(theme.PRIMARY), 2)); p.drawRoundedRect(QRectF(1, 2, 54, 28), 14, 14)
+            p.setBrush(Qt.NoBrush); p.setPen(QPen(theme.qc("focus_ring"), 2)); p.drawRoundedRect(QRectF(1, 2, 54, 28), 14, 14)
         p.end()
 
 
 class TickBox(QCheckBox):
-    """Check box that draws its own box + tick (the stock indicator has no tick when styled)."""
+    """Check box that draws its own box + tick. Looks exactly like the QSS QCheckBox indicator of the theme
+    (22 px box, 6 px radius, 2 px border, same tick)."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        theme.bind(self, lambda w: w.update())
 
     def sizeHint(self):
         return QSize(self.fontMetrics().horizontalAdvance(self.text()) + 40, 30)
 
     def paintEvent(self, e):
         p = QPainter(self); p.setRenderHint(QPainter.Antialiasing)
-        box = QRectF(2, (self.height() - 22) / 2, 22, 22)
-        on = self.isChecked()
-        p.setPen(QPen(QColor(theme.PRIMARY_DARK if on else "#94a3b8"), 2))
-        p.setBrush(QColor(theme.PRIMARY if on else "#ffffff")); p.drawRoundedRect(box, 6, 6)
+        box = QRectF(0, (self.height() - 22) / 2, 22, 22)
+        on, enabled = self.isChecked(), self.isEnabled()
+        if not enabled:
+            border, fill = "border", "primary_tint" if on else "surface_alt"
+        else:
+            border = "focus_ring" if self.hasFocus() else "primary" if (on or self.underMouse()) else "text_faint"
+            fill = "primary" if on else "surface"
+        inner = box.adjusted(1, 1, -1, -1)                     # the 2 px border is centred on the pen path
+        p.setPen(QPen(theme.qc(border), 2)); p.setBrush(theme.qc(fill)); p.drawRoundedRect(inner, 5, 5)
         if on:
-            p.setPen(QPen(QColor("#ffffff"), 2.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)); p.setBrush(Qt.NoBrush)
-            p.drawPolyline([QPointF(box.x() + 5, box.y() + 11.5), QPointF(box.x() + 9.5, box.y() + 16),
-                            QPointF(box.x() + 17, box.y() + 6.5)])
-        if self.hasFocus():
-            p.setBrush(Qt.NoBrush); p.setPen(QPen(QColor(theme.PRIMARY), 2)); p.drawRoundedRect(box.adjusted(-2, -2, 2, 2), 8, 8)
-        p.setPen(QColor(theme.TEXT if self.isEnabled() else "#94a3b8")); p.setFont(self.font())
-        p.drawText(QRectF(34, 0, self.width() - 34, self.height()), Qt.AlignVCenter | Qt.AlignLeft, self.text())
+            p.setPen(QPen(theme.qc("on_primary" if enabled else "text_faint"), 2.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.setBrush(Qt.NoBrush); p.drawPolyline(theme.tick_points(box))
+        p.setPen(theme.qc("text" if enabled else "text_faint")); p.setFont(self.font())
+        p.drawText(QRectF(32, 0, self.width() - 32, self.height()), Qt.AlignVCenter | Qt.AlignLeft, self.text())
         p.end()
 
 
@@ -324,7 +364,8 @@ class Collapsible(QWidget):
         self.toggle = QToolButton(); self.toggle.setText("  " + title); self.toggle.setCheckable(True)
         self.toggle.setToolButtonStyle(Qt.ToolButtonTextBesideIcon); self.toggle.setArrowType(Qt.RightArrow)
         self.toggle.setCursor(Qt.PointingHandCursor)
-        self.toggle.setStyleSheet(f"QToolButton{{border:none;font-size:15px;font-weight:bold;color:{theme.MUTED};padding:6px;}}")
+        theme.style(self.toggle, "QToolButton{border:none;background:transparent;font-size:{fs_body_lg}px;font-weight:bold;"
+                                 "color:{text_muted};padding:6px;} QToolButton:hover{color:{text};}")
         self.body = QWidget(); self.body.setVisible(False)
         self.body_layout = QVBoxLayout(self.body); self.body_layout.setContentsMargins(8, 0, 0, 0)
         self.toggle.toggled.connect(self.set_open)
@@ -344,13 +385,14 @@ class Collapsible(QWidget):
 
 
 class NavButton(QAbstractButton):
-    """Big sidebar button: drawn icon + plain word (+ optional count badge)."""
+    """Big sidebar button: drawn icon + plain word (+ optional count badge). Colours: sidebar_* tokens."""
 
     def __init__(self, icon_name, text, parent=None):
         super().__init__(parent)
         self.icon_name, self.badge = icon_name, 0
         self.setText(text); self.setCheckable(True); self.setAutoExclusive(True)
         self.setMinimumHeight(60); self.setCursor(Qt.PointingHandCursor); self.setFocusPolicy(Qt.TabFocus)
+        theme.bind(self, lambda w: w.update())
 
     def set_badge(self, n):
         self.badge = int(n); self.update()
@@ -362,31 +404,34 @@ class NavButton(QAbstractButton):
         p = QPainter(self); p.setRenderHint(QPainter.Antialiasing)
         r = QRectF(self.rect()).adjusted(8, 3, -8, -3)
         on = self.isChecked()
+        rad = theme.RADIUS["md"]
         if on:
-            p.setPen(Qt.NoPen); p.setBrush(QColor(theme.PRIMARY)); p.drawRoundedRect(r, 14, 14)
+            p.setPen(Qt.NoPen); p.setBrush(theme.qc("sidebar_active")); p.drawRoundedRect(r, rad, rad)
         elif self.underMouse():
-            p.setPen(Qt.NoPen); p.setBrush(QColor("#334155")); p.drawRoundedRect(r, 14, 14)
+            p.setPen(Qt.NoPen); p.setBrush(theme.qc("sidebar_hover")); p.drawRoundedRect(r, rad, rad)
         if self.hasFocus():
-            p.setBrush(Qt.NoBrush); p.setPen(QPen(QColor("#93c5fd"), 2)); p.drawRoundedRect(r, 14, 14)
-        p.drawPixmap(int(r.x() + 12), int(r.center().y() - 16), theme.icon(self.icon_name, 32, "#ffffff"))
-        p.setPen(QColor("#ffffff" if on else "#e2e8f0")); p.setFont(theme.make_font(17, on))
+            p.setBrush(Qt.NoBrush); p.setPen(QPen(theme.qc("focus_ring"), 2)); p.drawRoundedRect(r, rad, rad)
+        fg = "on_primary" if on else "sidebar_text"
+        p.drawPixmap(int(r.x() + 12), int(r.center().y() - 16), theme.icon(self.icon_name, fg, 32))
+        p.setPen(theme.qc(fg)); p.setFont(theme.make_font(theme.FONT["title"], on))
         p.drawText(QRectF(r.x() + 54, r.y(), r.width() - 60, r.height()), Qt.AlignVCenter | Qt.AlignLeft, self.text())
         if self.badge:
             bx = QRectF(r.x() + 32, r.center().y() - 22, 22, 22)       # small bubble on the icon's corner
-            p.setPen(QPen(QColor(theme.NAVY if not on else theme.PRIMARY), 2)); p.setBrush(QColor(theme.WARN)); p.drawEllipse(bx)
-            p.setPen(QColor("#ffffff")); p.setFont(theme.make_font(13, True))
+            p.setPen(QPen(theme.qc("sidebar_active" if on else "sidebar_bg"), 2)); p.setBrush(theme.qc("warning")); p.drawEllipse(bx)
+            p.setPen(theme.qc("on_primary")); p.setFont(theme.make_font(13, True))
             p.drawText(bx, Qt.AlignCenter, str(min(self.badge, 99)))
         p.end()
 
 
 class Dots(QWidget):
-    """'How sure am I' as three dots (0..3 filled) - no percentages."""
+    """'How sure am I' as three dots (0..3 filled) - no percentages. color: a colour token or '#hex'."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.level = 0; self.color = theme.GOOD
+        self.level = 0; self.color = "success"
         self.setFixedSize(66, 20)
         self.setAccessibleName("How sure I am")
+        theme.bind(self, lambda w: w.update())
 
     def set_level(self, n, color=None):
         self.level = max(0, min(3, int(n)))
@@ -397,7 +442,7 @@ class Dots(QWidget):
     def paintEvent(self, e):
         p = QPainter(self); p.setRenderHint(QPainter.Antialiasing); p.setPen(Qt.NoPen)
         for i in range(3):
-            p.setBrush(QColor(self.color if i < self.level else "#cbd5e1"))
+            p.setBrush(theme.qc(self.color) if i < self.level else theme.qc("border_strong"))
             p.drawEllipse(QPointF(10 + i * 23, 10), 8, 8)
         p.end()
 
@@ -405,24 +450,41 @@ class Dots(QWidget):
 def mirror_button(parent=None) -> QPushButton:
     """Checkable 'Mirror: On / Off' button with an icon, meant to float on top of the camera.
     Call .refresh() after a programmatic setChecked() made with signals blocked."""
-    from PySide6.QtGui import QIcon
     b = QPushButton("Mirror: On"); b.setCheckable(True)
     b.setAccessibleName("Mirror view"); b.setCursor(Qt.PointingHandCursor)
-    b.setIcon(QIcon(theme.icon("mirror", 28, "#ffffff"))); b.setIconSize(QSize(22, 22))
+    b.setIconSize(QSize(22, 22))
     b.setMinimumHeight(42)
-    # ON = solid green (a state, not a call to action); OFF = outlined and see-through
-    b.setStyleSheet("QPushButton{background:rgba(15,23,42,60);color:#ffffff;border:2px solid rgba(255,255,255,170);"
-                    "border-radius:21px;padding:4px 16px;font-size:15px;font-weight:bold;}"
-                    "QPushButton:hover{background:rgba(30,41,59,200);}"
-                    f"QPushButton:checked{{background:{theme.GOOD};border-color:#bbf7d0;}}")
+    b._compact = False
+
+    def restyle():
+        # ON = the accent colour (selected); OFF = outlined and see-through over the camera picture.
+        # compact (a small camera window): same look, tighter padding and a smaller font so the badge stays readable.
+        sm = b._compact
+        theme.style(b, "QPushButton{background:{overlay};color:{stage_text};border:2px solid {stage_text@70};"
+                       "border-radius:%dpx;padding:%s;font-size:%s;font-weight:bold;}"
+                       "QPushButton:hover{background:{stage_bg@90};}"
+                       "QPushButton:checked{background:{primary};color:{on_primary};border-color:{primary_hover};}"
+                       "QPushButton:checked:hover{background:{primary_hover};}"
+                       % ((15, "2px 8px", "{fs_caption}px") if sm else (21, "4px 16px", "{fs_body_lg}px")))
+        b.setMinimumHeight(30 if sm else 42)
+        b.setIconSize(QSize(16, 16) if sm else QSize(22, 22))
+
+    def set_compact(on):
+        on = bool(on)
+        if on != b._compact:
+            b._compact = on; restyle()
+    b.set_compact = set_compact
+    restyle()
 
     def refresh(*_):
         on = b.isChecked()
         b.setText("Mirror: On" if on else "Mirror: Off")
+        b.setIcon(QIcon(theme.icon("mirror", "on_primary" if on else "stage_text", 28)))
         b.setToolTip("Mirror is " + ("on" if on else "off") + ". It flips the camera, the sign pictures and the "
                      "animations, so you can copy them like in a mirror. I always read your real hands.")
     b.refresh = refresh
     b.toggled.connect(refresh); refresh()
+    theme.bind(b, lambda w: w.refresh())
     return b
 
 
@@ -439,30 +501,40 @@ class ClarifyPanel(QFrame):
     TITLE_KEYS = "Not sure - tap a button or press its number"
     TITLE = TITLE_FINGERS
     SIZE = "font-size:22px;"
-    PICK = "font-size:22px;border:5px solid #f59e0b;"
+    PICK = "font-size:22px;border:5px solid {warning};"
 
     def __init__(self):
         super().__init__()
         self.setObjectName("warncard")
         self.cands = []
         lay = QVBoxLayout(self); lay.setContentsMargins(16, 12, 16, 12); lay.setSpacing(8)
-        self.title = plain_label(self.TITLE, wrap=True, style="font-size:16px;font-weight:bold;color:#92400e;")
+        self._picked = 0                       # number of the button that is highlighted (0 = none)
+        self.title = plain_label(self.TITLE, wrap=True, style="font-size:16px;font-weight:bold;color:{warning_text};")
         top = QHBoxLayout(); top.setSpacing(10)
+        lay.addWidget(self.title); lay.addLayout(top)      # attach layouts BEFORE filling them: children get C++ ownership
         self.b_skip = btn("1) Skip", "", 60, tip="Cancel this one and carry on with the next sign  [1 finger or key 1 / S]")
         self.b_retry = btn("2) Retry", "", 60, tip="Sign it again  [2 fingers or key 2 / R]")
         for b in (self.b_skip, self.b_retry):
-            b.setStyleSheet(self.SIZE); b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed); top.addWidget(b)
+            b.setStyleSheet(theme.fmt(self.SIZE)); b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed); top.addWidget(b)
         self.b_skip.clicked.connect(self._skip); self.b_retry.clicked.connect(self._repeat)
-        self.grid = QGridLayout(); self.grid.setSpacing(8)
+        self.grid = QGridLayout(); self.grid.setSpacing(8); lay.addLayout(self.grid)
         self.word_btns = []
         for i in range(self.MAX_WORDS):
-            b = btn("", "primary", 60); b.setStyleSheet(self.SIZE); b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            b = btn("", "primary", 60); b.setStyleSheet(theme.fmt(self.SIZE)); b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             b.clicked.connect(lambda _=False, k=i: self._pick(k)); b.hide()
             self.word_btns.append(b); self.grid.addWidget(b, i // self.COLS, i % self.COLS)
         self.more = hint("For 6 to 10 fingers: show 5 on one hand and the rest on the other hand.", 13)
         self.carry = hint("Or just carry on signing: I skip this one after a moment.", 13)
-        lay.addWidget(self.title); lay.addLayout(top); lay.addLayout(self.grid); lay.addWidget(self.more); lay.addWidget(self.carry)
+        lay.addWidget(self.more); lay.addWidget(self.carry)
         self.hide()
+        theme.bind(self, lambda w: w._restyle())
+
+    def _restyle(self):
+        """Re-apply the button styles after a theme change (the highlighted one carries a theme colour)."""
+        for k in range(1, self.n_options + 1):
+            b = self._button(k)
+            if b is not None:
+                b.setStyleSheet(theme.fmt(self.PICK if self._picked == k else self.SIZE))
 
     fingers_on = True
 
@@ -500,10 +572,11 @@ class ClarifyPanel(QFrame):
     def set_finger(self, n, progress=0.0, seen=None, hand=False, options=0):
         """Highlight the button whose number the signer is holding up right now (n = 0: nothing) and say in words
         what is seen: the number read, or a hint when a hand is visible but no clear number can be read."""
+        self._picked = n
         for k in range(1, self.n_options + 1):
             b = self._button(k)
             if b is not None:
-                b.setStyleSheet(self.PICK if n == k else self.SIZE)
+                b.setStyleSheet(theme.fmt(self.PICK if n == k else self.SIZE))
         top = options or self.n_options
         if n > 0:
             text = f"Holding up {n} - keep your hand steady..."

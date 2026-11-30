@@ -340,10 +340,10 @@ def test_splitter_drag_respects_minimum_heights(win):
     drag_handle(lt, -60); t1, b1 = sizes(lt)
     assert t1 < t0 and b1 > b0 and t0 + b0 == t1 + b1
     drag_handle(lt, -2000); t2, b2 = sizes(lt)                          # all the way up
-    assert t2 == lt.split.widget(0).minimumHeight() >= 2 * CELL.height() and b2 >= lt.PANEL_MIN
-    assert lt.list.height() >= 2 * CELL.height()
+    assert t2 == lt.split.widget(0).minimumHeight() >= CELL.height() and b2 >= lt.PANEL_MIN
+    assert lt.list.height() >= CELL.height()                            # (one full row of cards is always left)
     drag_handle(lt, 3000); t3, b3 = sizes(lt)                           # all the way down
-    assert b3 >= lt.PANEL_MIN and t3 >= 2 * CELL.height()
+    assert b3 >= lt.PANEL_MIN and t3 >= lt.split.widget(0).minimumHeight()
     lt.list.setCurrentRow(0); app.processEvents()
     assert lt.save_bar.isVisibleTo(lt) and lt.b_save.height() >= 40 and lt.b_cancel.height() >= 40
     # Save / Cancel stay inside the panel at the smallest panel size
@@ -357,12 +357,12 @@ def test_no_clipping_at_several_window_sizes(win, size):
     lt = win.lib_tab; win.resize(*size); pump(timeout=0.15)
     lt.list.setCurrentRow(0); pump(timeout=0.1)
     t, b = sizes(lt)
-    assert t >= 2 * CELL.height() and b >= lt.PANEL_MIN
+    assert t >= lt.split.widget(0).minimumHeight() >= CELL.height() and b >= lt.PANEL_MIN
     # nothing of the splitter is cut off: either it fits in the view or the whole screen scrolls
-    vp = lt.page_scroll.viewport()
     sp = lt.split.mapTo(lt.body, QPoint(0, 0))
     fits = sp.y() + lt.split.height() <= lt.body.height() + 1
     assert fits and lt.body.height() >= lt.body.minimumSizeHint().height()
+    assert lt.split.widget(1) is lt.panel and lt.body.isAncestorOf(lt.split)       # the divider is in the signs column only
     assert lt.b_save.mapTo(lt.panel, QPoint(0, 0)).y() + lt.b_save.height() <= lt.panel.height()
     assert lt.page_scroll.horizontalScrollBar().maximum() == 0
     if size[1] >= 860:

@@ -29,7 +29,8 @@ from .widgets import (Collapsible, Switch, TickBox, auto_direction, card, frame_
 ROOT = Path(__file__).resolve().parents[2]
 CELL = QSize(144, 150)                # one card in the signs grid (thumbnail + up to two lines of word)
 THUMB = QSize(124, 90)
-LIST_PAD = 14                         # the list's frame + padding around its two rows of cards
+LIST_PAD = 14                         # the list's frame + padding around its rows of cards
+LIST_MIN_H = CELL.height() + LIST_PAD  # the least the signs list is ever squeezed to: ONE full row of cards
 CARD_PAD = 4                          # space between the cell edge and the card (the word gets up to two lines)
 ROLE_ID, ROLE_FLAGS = Qt.UserRole, Qt.UserRole + 1
 GOAL_EXAMPLES = 3
@@ -40,8 +41,8 @@ TREE_MIN, TREE_MAX = 260, 560         # how narrow / wide the user can drag it
 WIDE_MIN = 800                        # the tab is at least this wide: categories on the left, else above the list
 BULK_CONFIRM = 100                    # switching on more than this many signs at once asks first
 UNDO_MS = 30000
-SPLIT_KEY = "my_signs_split"          # saved setting: share of the height given to the signs list
-SPLIT_DEFAULT = 0.6
+SPLIT_KEY = "my_signs_split_v2"       # saved setting: share of the signs column given to the dictionary above the edit panel
+SPLIT_DEFAULT = 0.72                  # (the old key held the list's share only: a new key, so no stale value is read)
 HANDLE_H = 20
 ALL_CATS = "All categories"
 CHIPS = (("mine", "Recorded by me"), ("inuse", "Switched on"), ("all", "All dictionary"))
@@ -249,9 +250,17 @@ class PageScroll(QScrollArea):
     """Gives its page the viewport size, but never less than the page's real minimum height (then it scrolls).
     (QScrollArea's own 'resizable' mode sizes wrapped-text pages by their preferred height instead.)"""
 
-    def __init__(self):
+    def __init__(self, fit_width=False):
         super().__init__()
         self.setFrameShape(QFrame.NoFrame); self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.keep = None                  # a child that must stay in view (the list) when squeezed
+        self.fit_width = fit_width        # never narrower than the page (a column inside a splitter: it has no sideways scroll)
+
+    def minimumSizeHint(self):
+        s, w = super().minimumSizeHint(), self.widget()
+        if self.fit_width and w is not None:
+            return QSize(max(s.width(), w.minimumSizeHint().width() + self.verticalScrollBar().sizeHint().width()), s.height())
+        return s
 
     def setWidget(self, w):
         super().setWidget(w); w.installEventFilter(self); self.fit()
@@ -263,6 +272,19 @@ class PageScroll(QScrollArea):
         vp = self.viewport().size()
         h = max(vp.height(), w.minimumSizeHint().height())
         w.resize(vp.width(), h)
+        self.reveal()
+
+    def reveal(self):
+        """Squeezed (the page is taller than the view): scroll just enough that `keep` (the list) is in view, never zero rows."""
+        k, w, sb = self.keep, self.widget(), self.verticalScrollBar()
+        if k is None or w is None or sb.maximum() <= 0:
+            return
+        y = k.mapTo(w, QPoint(0, 0)).y()
+        need = min(k.height(), self.viewport().height())      # all of it when it fits (list + its filter row), else its start
+        v = max(y + need - self.viewport().height(), min(sb.value(), y))
+        v = max(0, min(v, sb.maximum()))
+        if v != sb.value():
+            sb.setValue(v)
 
     def resizeEvent(self, e):
         super().resizeEvent(e); self.fit()
@@ -416,7 +438,14 @@ class LibraryTab(QWidget):
         main.addWidget(right, 1)
         self.tree_panel.installEventFilter(self)
         v.addLayout(main, 1)
-        v = rv
+        # the draggable divider lives in the signs column only (the category card keeps the full height beside it):
+        # above it the sign dictionary (in a scroll area, so a squeezed top part scrolls and never blocks the drag),
+        # below it the edit panel of the chosen sign
+        split = GripSplitter(); self.split = split; rv.addWidget(split, 1)
+        self.dict_scroll = PageScroll(fit_width=True)
+        dict_body = QWidget(); self.dict_body = dict_body
+        self.dict_scroll.setWidget(dict_body); split.addWidget(self.dict_scroll)
+        v = QVBoxLayout(dict_body); v.setContentsMargins(0, 0, 0, 0); v.setSpacing(S[1])
 
         # (the old category drop-down is kept in sync with the tree but hidden: the tree replaced it)
         self.cat_combo = QComboBox(self.body); self.cat_combo.hide()
@@ -443,7 +472,6 @@ class LibraryTab(QWidget):
         pr.addWidget(self.phrase_btn); pr.addWidget(self.missing, 1)
         self.phrase_row.hide(); v.addWidget(self.phrase_row)
 
-        split = GripSplitter(); self.split = split
         top = QWidget(); tl = QVBoxLayout(top); tl.setContentsMargins(0, 0, 0, 0); tl.setSpacing(S[0])
         self.empty = plain_label("", wrap=True, style="color:{text_muted};font-size:{fs_body_lg}px;padding:12px;")
         self.empty.setAlignment(Qt.AlignCenter); self.empty.hide()
@@ -461,7 +489,7 @@ class LibraryTab(QWidget):
         self.list.setDragEnabled(True); self.list.setDragDropMode(QAbstractItemView.DragOnly)
         self.list.setDefaultDropAction(Qt.MoveAction)
         self.list.itemSelectionChanged.connect(self._update_selection_buttons)
-        self.list.setItemDelegate(SignDelegate(self.list)); self.list.setMinimumHeight(2 * CELL.height() + LIST_PAD)
+        self.list.setItemDelegate(SignDelegate(self.list)); self.list.setMinimumHeight(LIST_MIN_H)
         self.list.itemClicked.connect(lambda it: self.play_entry.emit(it.data(ROLE_ID)))
         self.list.itemDoubleClicked.connect(lambda it: self.play_entry.emit(it.data(ROLE_ID)))
         self.list.itemActivated.connect(lambda it: self.play_entry.emit(it.data(ROLE_ID)))
@@ -474,14 +502,15 @@ class LibraryTab(QWidget):
         br = QHBoxLayout(); br.setSpacing(S[1])                         # under the list: the filter, and the sign files
         br.addWidget(self.chk_hidden); br.addStretch(1); br.addWidget(self.b_pkg_export); br.addWidget(self.b_pkg_import)
         tl.addLayout(br)
-        top.setMinimumHeight(2 * CELL.height() + LIST_PAD + S[0] + max(self.chk_hidden.sizeHint().height(), CH["sm"]))
-        split.addWidget(top)
+        top_min = LIST_MIN_H + S[0] + max(self.chk_hidden.sizeHint().height(), CH["sm"])
+        top.setMinimumHeight(top_min); v.addWidget(top, 1)
+        self.dict_scroll.keep = top                    # a squeezed dictionary always scrolls to show one full row of the list
+        self.dict_scroll.setMinimumHeight(top_min)     # ...so the divider can go up until just that is left
         panel = self._build_edit(); self.panel = panel
         panel.setMinimumHeight(self.PANEL_MIN)
         split.addWidget(panel)
         split.setStretchFactor(0, 1); split.setStretchFactor(1, 1)
         split.drag_done.connect(self._save_ratio); split.reset_done.connect(self._save_ratio)
-        v.addWidget(split, 1)
         theme.bind(self, LibraryTab._on_theme)
         self._adapt()
 
@@ -528,7 +557,7 @@ class LibraryTab(QWidget):
         self.tree_title.setVisible(wide); self.tree_fold.toggle.setVisible(not wide)
         self.tree_fold.set_open(True if wide else self._tree_open)
         self.tree_fold.body.setVisible(True if wide else self._tree_open)
-        self.tree.setMinimumHeight(2 * CELL.height() if wide else 160)
+        self.tree.setMinimumHeight(CELL.height() // 2 if wide else 160)
         m = theme.SPACE[2] if wide else theme.SPACE[1]                 # a folded header is a slim bar
         self.tree_panel.layout().setContentsMargins(m, m if wide else theme.SPACE[0], m, m if wide else theme.SPACE[0])
 
